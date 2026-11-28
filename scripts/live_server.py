@@ -109,6 +109,7 @@ MAX_DISPLAY_DELAY_SEC = 1.0
 # Uploaded files play behind capture by however long the models need, so frames
 # are shown at an even pace instead of freezing and then bursting. The floor is a
 # small fixed lag; the ceiling bounds how far playback may trail the file clock.
+SECONDARY_ID_OFFSET = 1_000_000  # track-id range of the general pose model
 VIDEO_DISPLAY_DELAY_SEC = 0.35
 VIDEO_MAX_DISPLAY_DELAY_SEC = 2.5
 VIDEO_MAX_STREAM_FPS = 20.0
@@ -677,6 +678,10 @@ class DrowningWatcher:
         self.behavior_travel = float(cfg.get("behavior_max_travel", 0.35))
         self.behavior_aspect = float(cfg.get("behavior_min_aspect", 0.9))
         self.behavior_min_samples = max(2, int(cfg.get("behavior_min_samples", 3)))
+        self.pose_swim_fallback = bool(cfg.get("pose_swim_fallback", True))
+        self.debug = bool(cfg.get("debug_log", False))
+        self._debug_at = 0.0
+        self.swimming_hold_mult = max(1.0, float(cfg.get("behavior_swimming_hold_mult", 2.0)))
         self.behavior_flat = bool(cfg.get("behavior_flat_drowning", False))
         self.floating_relabel = bool(cfg.get("floating_relabel_enabled", False))
         self.water_classes = {str(c).lower() for c in cfg.get("water_classes", ["Swimming", "Drowning", "Floating"])}
@@ -689,6 +694,20 @@ class DrowningWatcher:
         self.floating_from = {str(c).lower() for c in cfg.get("floating_from_classes", ["Normal"])}
         self.floating_aspect = float(cfg.get("floating_min_aspect", 1.4))
         self.floating_conf = float(cfg.get("floating_confidence", 0.05))
+        # Floating must be a body lying flat (wider than tall) and in the pool.
+        self.floating_lying_aspect = float(cfg.get("floating_lying_aspect", 1.2))
+        # Movement: a swimmer travels; floaters and drowning people stay roughly put.
+        self.movement_window = float(cfg.get("movement_window_sec", 3.0))
+        self.movement_min_span = float(cfg.get("movement_min_span_sec", 1.5))
+        self.floating_max_travel = float(cfg.get("floating_max_travel", 0.35))
+        self.drowning_swim_travel = float(cfg.get("drowning_swim_travel", 0.6))
+        self._move_tracks: dict[int, dict] = {}
+        self._next_move_track = 1
+        # A swimmer's box is wide or roughly square; a tall narrow box is someone standing.
+        self.swimming_max_upright_aspect = float(cfg.get("swimming_max_upright_aspect", 2.0))
+        self.floating_min_water = float(cfg.get("floating_min_water_frac", 0.25))
+        self.water_hue_min = int(cfg.get("water_hue_min", 70))
+        self.water_hue_max = int(cfg.get("water_hue_max", 130))
         self.latch_sec = float(cfg.get("drowning_latch_sec", 5.0))
         self.class_window = max(0.5, float(cfg.get("class_window_sec", 2.0)))
         self.class_confirm_hits = max(1, int(cfg.get("class_confirm_hits", 2)))
@@ -745,6 +764,7 @@ class DrowningWatcher:
             self._prev_gray = None
             self._prev_gray_at = 0.0
             self._motion_acc = None
+            self._move_tracks.clear()
 
     def _update_motion(self, frame, now: float):
         """Boolean mask (downscaled) of pixels that changed over the last ~2 inferred frames."""
@@ -936,9 +956,17 @@ class DrowningWatcher:
         still = []
         for tid in matched:
             tr = self._tracks[tid]
-            window = [h for h in tr["history"] if now - h[0] <= self.behavior_hold + self.gap_sec]
-            if len(window) < self.behavior_min_samples or window[-1][0] - window[0][0] < self.behavior_hold:
+            # When the activity model says this person is swimming, stillness alone
+            # has to last much longer before it overrides that.
+            hold = self.behavior_hold * (
+                self.swimming_hold_mult if str(tr["last"].get("name", "")).lower() == "swimming" else 1.0
+            )
+            window = [h for h in tr["history"] if now - h[0] <= hold + self.gap_sec]
+            if len(window) < self.behavior_min_samples or window[-1][0] - window[0][0] < hold:
                 continue
+            recent_travel = tr["last"].get("_travel")
+            if recent_travel is not None and recent_travel > self.floating_max_travel:
+                continue  # it is clearly travelling through the water
             heights = sorted(h[4] for h in window)
             widths = sorted(h[3] for h in window)
             size = max(1.0, heights[len(heights) // 2])
@@ -966,6 +994,130 @@ class DrowningWatcher:
             still.append(tr["last"])
         return still
 
+    def _measure_movement(self, detections: list, now: float):
+        """Tag each detection with `_travel`: how far its body moved over ~3 s, in body lengths.
+
+        None means there is not enough history yet to say. Swimmers keep travelling
+        through the water, while floaters and drowning people stay roughly in place.
+        """
+        matched = set()
+        for d in sorted(detections, key=lambda item: item["conf"], reverse=True):
+            x1, y1, x2, y2 = d["xyxy"]
+            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            size = max(1.0, x2 - x1, y2 - y1)
+            best, best_dist = None, 0.8
+            for tid, tr in self._move_tracks.items():
+                if tid in matched:
+                    continue
+                dist = math.hypot(cx - tr["cx"], cy - tr["cy"]) / max(size, tr["size"])
+                if dist <= best_dist:
+                    best, best_dist = tid, dist
+            if best is None:
+                best = self._next_move_track
+                self._next_move_track += 1
+                self._move_tracks[best] = {"history": deque(maxlen=64)}
+            matched.add(best)
+            tr = self._move_tracks[best]
+            tr.update(cx=cx, cy=cy, size=size, seen=now)
+            tr["history"].append((now, cx, cy, size))
+            window = [h for h in tr["history"] if now - h[0] <= self.movement_window]
+            d["_travel"] = None
+            if len(window) >= 3 and window[-1][0] - window[0][0] >= self.movement_min_span:
+                mid = window[0][0] + (window[-1][0] - window[0][0]) / 2
+                first = [h for h in window if h[0] < mid]
+                last = [h for h in window if h[0] >= mid]
+                if first and last:
+                    ax = sum(h[1] for h in first) / len(first)
+                    ay = sum(h[2] for h in first) / len(first)
+                    bx = sum(h[1] for h in last) / len(last)
+                    by = sum(h[2] for h in last) / len(last)
+                    body = sorted(h[3] for h in window)[len(window) // 2]
+                    d["_travel"] = math.hypot(bx - ax, by - ay) / max(1.0, body)
+        for tid in [t for t, tr in self._move_tracks.items() if now - tr["seen"] > 2.5]:
+            del self._move_tracks[tid]
+
+    def _pose_swim_candidates(self, detections: list, reports: list, frame, zones_px, orange_px, use_zones: bool) -> list:
+        """Pose-tracked people in the water that no activity box covers yet."""
+        if not self.pose_swim_fallback:
+            return []
+        candidates = []
+        for r in reports:
+            if r.get("xyxy") is None:
+                continue
+            box = [float(v) for v in r["xyxy"]]
+            bw, bh = max(1.0, box[2] - box[0]), max(1.0, box[3] - box[1])
+            if bh > self.swimming_max_upright_aspect * bw:
+                continue  # standing posture
+            if any(_box_overlap_of_smaller(box, d["xyxy"]) >= 0.4 for d in detections):
+                continue
+            if not self._in_pool(frame, box, zones_px, orange_px, use_zones):
+                continue
+            candidates.append({"xyxy": box, "name": "Swimming", "conf": 0.35, "alert": False, "synthetic": True})
+        return candidates
+
+    def _apply_movement_rules(self, detections: list):
+        """A body that is travelling is swimming, whatever else the model said."""
+        for d in detections:
+            travel = d.get("_travel")
+            if travel is None:
+                continue
+            name = d["name"].lower()
+            if (name == "floating" and travel > self.floating_max_travel) or (
+                name == "drowning" and travel > self.drowning_swim_travel
+            ):
+                d["name"] = "Swimming"
+                d["alert"] = False
+
+    def _water_fraction(self, frame, xyxy) -> float:
+        """Share of pixels around a box that look like pool water (cyan/blue)."""
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = xyxy
+        bw, bh = x2 - x1, y2 - y1
+        # Sample the band around the bottom of the box, where the person meets the
+        # ground or the water. The background above (a pool behind someone standing
+        # on the deck) must not count as "in the pool".
+        ix1, iy1 = int(max(0, x1 - 0.1 * bw)), int(max(0, y2 - 0.12 * bh))
+        ix2, iy2 = int(min(w, x2 + 0.1 * bw)), int(min(h, y2 + 0.25 * bh))
+        if ix2 - ix1 < 4 or iy2 - iy1 < 4:
+            return 0.0
+        crop = frame[iy1:iy2, ix1:ix2]
+        scale = min(1.0, 96.0 / max(crop.shape[:2]))
+        if scale < 1.0:
+            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+        water = (hue >= self.water_hue_min) & (hue <= self.water_hue_max) & (sat >= 45) & (val >= 50)
+        return float(water.mean())
+
+    def _in_pool(self, frame, xyxy, zones_px, orange_px, use_zones: bool) -> bool:
+        """Water must be at the person's feet/body. The yellow zone also covers the deck, so zones alone cannot tell."""
+        pool_drawn = use_zones and any(
+            z["enabled"] and len(z.get("points") or []) >= 3 for z in zones_px.values()
+        )
+        x1, y1, x2, y2 = xyxy
+        if pool_drawn and classify_zone((x1 + x2) / 2, (y1 + y2) / 2, zones_px, orange_px) == "clear":
+            return False
+        return self._water_fraction(frame, xyxy) >= self.floating_min_water
+
+    def _enforce_floating_rules(self, detections: list, frame, zones_px, orange_px, use_zones: bool):
+        """Swimming and Floating only happen in the pool; Floating also needs a body lying flat.
+
+        Anything that fails is Normal, so a person standing on the deck (or upright
+        in shallow water) is never called a swimmer or floater.
+        """
+        for d in detections:
+            name = d["name"].lower()
+            if name not in ("floating", "swimming"):
+                continue
+            x1, y1, x2, y2 = d["xyxy"]
+            bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+            if name == "floating":
+                posture_ok = bw >= self.floating_lying_aspect * bh
+            else:
+                posture_ok = bh <= self.swimming_max_upright_aspect * bw
+            if not posture_ok or not self._in_pool(frame, d["xyxy"], zones_px, orange_px, use_zones):
+                d["name"] = "Normal"
+
     def _relabel_floating(self, detections: list, zones_px, orange_px, use_zones: bool):
         """Rewrite flat Normal/Swimming boxes to Floating (model often confuses floaters as swimming)."""
         floats = [
@@ -979,8 +1131,13 @@ class DrowningWatcher:
             x1, y1, x2, y2 = d["xyxy"]
             if pool_drawn and classify_zone((x1 + x2) / 2, y2, zones_px, orange_px) == "clear":
                 continue
+            travel = d.get("_travel")
+            if travel is not None and travel > self.floating_max_travel:
+                continue  # it is travelling through the water: a swimmer, not a floater
             rival = any(_box_overlap_of_smaller(d["xyxy"], f["xyxy"]) >= 0.5 for f in floats)
-            flat = (x2 - x1) >= self.floating_aspect * max(1.0, y2 - y1)
+            # A flat box alone only means "floating" once it has been seen to stay put;
+            # a swimmer in freestyle is just as flat.
+            flat = (x2 - x1) >= self.floating_aspect * max(1.0, y2 - y1) and travel is not None
             if rival or flat:
                 d["name"] = "Floating"
 
@@ -1157,8 +1314,22 @@ class DrowningWatcher:
         ]
         if self.splash_filter:
             detections = self._reject_small_splashes(detections, frame, reports, now)
+        if self.debug and now - self._debug_at >= 1.0:
+            self._debug_at = now
+            raw = ", ".join(f"{d['name']} {d['conf']:.2f}" for d in detections) or "nothing"
+            print(f"[activity] raw model output: {raw}")
+        swim_candidates = self._pose_swim_candidates(detections, reports, frame, zones_px, orange_px, use_zones)
+        self._measure_movement(detections + swim_candidates, now)
         if self.floating_relabel:
             self._relabel_floating(detections, zones_px, orange_px, use_zones)
+        self._enforce_floating_rules(detections, frame, zones_px, orange_px, use_zones)
+        self._apply_movement_rules(detections)
+        # A person in the water whom the activity model did not label, but who is
+        # clearly travelling, is a swimmer.
+        detections.extend(
+            c for c in swim_candidates
+            if c.get("_travel") is not None and c["_travel"] > self.floating_max_travel
+        )
         detections = [d for d in detections if d["conf"] >= min_conf]
         kept = []
         for box in sorted(detections, key=lambda b: b["conf"], reverse=True):
@@ -1569,8 +1740,13 @@ def annotate_frame(frame, model, zcfg, tracker, conf, kpt_conf, imgsz: int,
                    calibrator: SpatialCalibrator | None = None,
                    after_hours: bool = False,
                    person_filter: dict | None = None,
-                   tracker_cfg: str = "botsort.yaml"):
-    """Run pose track + supervision; return reports, the scene to draw, and supervision events."""
+                   tracker_cfg: str = "botsort.yaml",
+                   secondary: dict | None = None):
+    """Run pose track + supervision; return reports, the scene to draw, and supervision events.
+
+    `secondary` ({"model", "conf", "imgsz", "filter"}) adds a general-purpose pose model
+    that catches people the pool-trained model misses, such as people standing on the deck.
+    """
     results = model.track(
         source=frame,
         conf=conf,
@@ -1581,13 +1757,46 @@ def annotate_frame(frame, model, zcfg, tracker, conf, kpt_conf, imgsz: int,
         verbose=False,
         stream=False,
     )
-    if not results:
-        return [], {"people": [], "overlay": None, **crowding_state(0, crowding_cfg)}, []
+    reports = []
+    if results:
+        _, reports = process_result(
+            results[0], zcfg, tracker, kpt_conf, persist=True,
+            draw_zone_overlay=False, draw_people=False, person_filter=person_filter,
+        )
 
-    _, reports = process_result(
-        results[0], zcfg, tracker, kpt_conf, persist=True,
-        draw_zone_overlay=False, draw_people=False, person_filter=person_filter,
-    )
+    if secondary is not None:
+        extra = secondary["model"].track(
+            source=frame,
+            conf=secondary["conf"],
+            iou=float((secondary["filter"] or {}).get("nms_iou", 0.7)),
+            imgsz=secondary["imgsz"],
+            tracker=tracker_cfg,
+            persist=True,
+            classes=[0],
+            verbose=False,
+            stream=False,
+        )
+        if extra:
+            _, extra_reports = process_result(
+                extra[0], zcfg, tracker, kpt_conf, persist=True,
+                draw_zone_overlay=False, draw_people=False,
+                person_filter=secondary["filter"], id_offset=SECONDARY_ID_OFFSET,
+            )
+            for r in extra_reports:
+                duplicate = any(
+                    _box_overlap_of_smaller(
+                        [float(v) for v in r["xyxy"]], [float(v) for v in p["xyxy"]],
+                    ) >= 0.5
+                    for p in reports
+                )
+                if duplicate:
+                    # The pool model already has this person; do not track them twice.
+                    tracker.states.pop(r["id"], None)
+                else:
+                    reports.append(r)
+
+    if not reports:
+        return [], {"people": [], "overlay": None, **crowding_state(0, crowding_cfg)}, []
 
     sup_enabled = bool(supervision_cfg and supervision_cfg.get('enabled', False))
     people = [
@@ -2194,6 +2403,35 @@ def capture_loop(cfg: dict):
         )
     print(f"[stream] pose: keypoints={kpt_shape[0]} conf={conf:g} kpt_conf={kpt_conf:g}")
 
+    # The pool-trained pose model is weak on people standing on the deck, so a
+    # general pose model runs beside it and fills in whoever it misses.
+    secondary = None
+    secondary_name = str(pose_cfg.get("secondary_model") or "").strip()
+    if secondary_name:
+        secondary_path = Path(secondary_name)
+        if not secondary_path.is_absolute():
+            secondary_path = SCRIPTS_DIR / secondary_path
+        if secondary_path.exists():
+            secondary_model = YOLO(str(secondary_path))
+            if secondary_model.task == "pose":
+                secondary_conf = float(pose_cfg.get("secondary_confidence", 0.4))
+                secondary = {
+                    "model": secondary_model,
+                    "conf": secondary_conf,
+                    "imgsz": int(pose_cfg.get("secondary_imgsz", 640)),
+                    "filter": {
+                        **person_filter,
+                        "min_confidence": secondary_conf,
+                        "require_upper_body": True,
+                        "min_keypoints": max(6, int(person_filter.get("min_keypoints", 3))),
+                    },
+                }
+                print(f"[stream] secondary pose model {secondary_path.name} conf={secondary_conf:g}")
+            else:
+                print(f"[stream] WARN secondary model {secondary_path.name} is not a pose model — ignored")
+        else:
+            print(f"[stream] WARN secondary pose model {secondary_path} not found — ignored")
+
     drowning = None
     activity_pose_model = None
     drown_cfg = cfg.get("DROWNING", {})
@@ -2277,8 +2515,9 @@ def capture_loop(cfg: dict):
     def reset_tracking():
         """Forget every track so a new source (or a video replay) raises its own alerts."""
         tracker.states.clear()
-        for yolo_tracker in getattr(getattr(model, "predictor", None), "trackers", None) or []:
-            yolo_tracker.reset()
+        for tracked_model in (model, (secondary or {}).get("model")):
+            for yolo_tracker in getattr(getattr(tracked_model, "predictor", None), "trackers", None) or []:
+                yolo_tracker.reset()
         reset_people()
         if drowning:
             drowning.reset()
@@ -2432,6 +2671,7 @@ def capture_loop(cfg: dict):
                     after_hours=after_hours_now(),
                     person_filter=person_filter,
                     tracker_cfg=tracker_cfg,
+                    secondary=secondary,
                 )
                 sync_people(reports, frame.shape[1], time.time())
                 drowning_events = []

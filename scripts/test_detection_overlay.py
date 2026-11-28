@@ -471,6 +471,68 @@ class DetectionOverlayTest(unittest.TestCase):
         ], dtype=float)
         self.assertTrue(looks_like_person(0.9, conf, pose_filter, [25.0, 0.0, 75.0, 155.0], person))
 
+    def test_floating_requires_lying_body_in_the_pool(self):
+        import cv2
+
+        watcher = self._splash_watcher()
+        water = np.full((200, 400, 3), (200, 190, 40), np.uint8)  # BGR teal pool
+        deck = np.full((200, 400, 3), (120, 140, 170), np.uint8)  # BGR tan deck
+
+        def run(frame, box):
+            det = {"xyxy": box, "name": "Floating", "conf": 0.9, "alert": False}
+            watcher._enforce_floating_rules([det], frame, {}, 0, False)
+            return det["name"]
+
+        lying = [100.0, 80.0, 300.0, 140.0]
+        standing = [150.0, 20.0, 210.0, 180.0]
+        self.assertEqual(run(water, lying), "Floating")
+        self.assertEqual(run(water, standing), "Normal")  # upright, even in water
+        self.assertEqual(run(deck, lying), "Normal")  # lying shape but outside the pool
+
+    def test_swimming_requires_water_and_a_non_standing_posture(self):
+        watcher = self._splash_watcher()
+        water = np.full((200, 400, 3), (200, 190, 40), np.uint8)
+        deck = np.full((200, 400, 3), (120, 140, 170), np.uint8)
+
+        def run(frame, box):
+            det = {"xyxy": box, "name": "Swimming", "conf": 0.9, "alert": False}
+            watcher._enforce_floating_rules([det], frame, {}, 0, False)
+            return det["name"]
+
+        self.assertEqual(run(water, [100.0, 80.0, 220.0, 140.0]), "Swimming")
+        self.assertEqual(run(deck, [100.0, 80.0, 220.0, 140.0]), "Normal")  # not in the pool
+        self.assertEqual(run(water, [150.0, 10.0, 190.0, 180.0]), "Normal")  # tall and standing
+
+    def test_travelling_body_is_swimming_not_floating_or_drowning(self):
+        watcher = self._splash_watcher()
+
+        def run(names, step):
+            last = []
+            for i in range(6):
+                shift = step * i
+                last = [
+                    {"xyxy": [50.0 + shift, 80.0, 150.0 + shift, 130.0], "name": n, "conf": 0.9, "alert": n == "Drowning"}
+                    for n in names
+                ]
+                watcher._measure_movement(last, 1.0 + 0.5 * i)
+                watcher._apply_movement_rules(last)
+            return [d["name"] for d in last]
+
+        self.assertEqual(run(["Floating"], 40.0), ["Swimming"])  # 80 px/s across a 100 px body
+        self.assertEqual(run(["Drowning"], 80.0), ["Swimming"])
+        watcher.reset()
+        self.assertEqual(run(["Floating"], 1.0), ["Floating"])  # barely moves
+        watcher.reset()
+        self.assertEqual(run(["Drowning"], 5.0), ["Drowning"])  # thrashing in place
+
+    def test_flat_box_needs_to_stay_put_before_it_is_floating(self):
+        watcher = self._splash_watcher()
+        for i in range(6):
+            swimmer = [{"xyxy": [50.0 + 60 * i, 80.0, 250.0 + 60 * i, 130.0], "name": "Swimming", "conf": 0.9, "alert": False}]
+            watcher._measure_movement(swimmer, 1.0 + 0.5 * i)
+            watcher._relabel_floating(swimmer, {}, 0, False)
+        self.assertEqual(swimmer[0]["name"], "Swimming")
+
     def test_shared_pose_filter_accepts_horizontal_partial_swimmers(self):
         pose_filter = live_server.person_filter_from_config({
             "person_confidence": 0.3,

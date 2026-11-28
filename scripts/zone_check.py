@@ -879,7 +879,7 @@ def draw_person(frame, track_id, xyxy, foot, src, left, right, kxy, kcf, kpt_con
 
     activity_tags = []
     if activity_name.lower() in ACTIVITY_TAG_COLORS:
-        activity_tags.append((f"P{track_id} · {activity_name.upper()}", ACTIVITY_TAG_COLORS[activity_name.lower()]))
+        activity_tags.append((f"P{int(track_id) % 1_000_000} · {activity_name.upper()}", ACTIVITY_TAG_COLORS[activity_name.lower()]))
     # The camera overlay is activity-only. Supervision continues internally
     # for alert/dashboard logic but never changes the activity box or label.
     _draw_compact_tags(frame, x1, y1, activity_tags, placement="above")
@@ -912,8 +912,11 @@ def resolve_source(source: str, rtsp_url: str | None):
     return [str(p) for p in found], "folder"
 
 
-def people_from_result(result, tracked: bool = False):
-    """Yield (id, box, keypoints, keypoint confidences) per detection."""
+def people_from_result(result, tracked: bool = False, id_offset: int = 0):
+    """Yield (id, box, keypoints, keypoint confidences) per detection.
+
+    `id_offset` keeps track ids from a second pose model distinct from the first.
+    """
     if result.boxes is None or len(result.boxes) == 0:
         return
     n = len(result.boxes)
@@ -931,7 +934,7 @@ def people_from_result(result, tracked: bool = False):
         else None
     )
     for i in range(n):
-        yield int(ids[i]), xyxy[i], (None if kxy is None else kxy[i]), (None if kcf is None else kcf[i])
+        yield int(ids[i]) + id_offset, xyxy[i], (None if kxy is None else kxy[i]), (None if kcf is None else kcf[i])
 
 
 HEAD_KEYPOINTS = slice(0, 5)  # nose, eyes, ears
@@ -951,7 +954,7 @@ def person_filter_from_config(pose_cfg: dict) -> dict:
         "min_box_px": float(pose_cfg.get("min_box_px", 12)),
         "max_aspect": float(pose_cfg.get("max_box_aspect", 5.0)),
         "max_bone_frac": float(pose_cfg.get("max_bone_frac", 0.6)),
-        "max_bone_crossings": int(pose_cfg.get("max_bone_crossings", 2)),
+        "max_bone_crossings": int(pose_cfg.get("max_bone_crossings", 6)),
         "confirm_hits": int(pose_cfg.get("confirm_hits", 3)),
         "confirm_window_sec": float(pose_cfg.get("confirm_window_sec", 1.5)),
         "nms_iou": float(pose_cfg.get("nms_iou", 0.5)),
@@ -1078,7 +1081,7 @@ def _same_skeleton(a, b, kpt_conf) -> bool:
 
 def process_result(result, zcfg, tracker: PersonTracker, kpt_conf, persist: bool,
                    draw_zone_overlay: bool = True, draw_people: bool = True,
-                   person_filter: dict | None = None):
+                   person_filter: dict | None = None, id_offset: int = 0):
     frame = result.orig_img.copy()
     h, w = frame.shape[:2]
     zones_px = zone_pixels(zcfg, w, h)
@@ -1094,8 +1097,19 @@ def process_result(result, zcfg, tracker: PersonTracker, kpt_conf, persist: bool
     box_conf = result.boxes.conf.cpu().numpy() if result.boxes is not None and result.boxes.conf is not None else None
     confirm_hits = int(person_filter.get("confirm_hits", 1)) if person_filter and persist else 1
     confirm_window = float(person_filter.get("confirm_window_sec", 1.5)) if person_filter else 0.0
+    if persist:
+        # On a slow machine inference may run only once a second or less. A fixed
+        # window then never holds `confirm_hits` detections, so nobody is ever
+        # confirmed. Stretch the window to cover a few of the actual intervals.
+        if id_offset == 0:  # one measurement per frame, not one per model
+            last_run = getattr(tracker, "_last_process_at", None)
+            tracker._last_process_at = now
+            if last_run is not None and now - last_run < 10.0:
+                ema = getattr(tracker, "_infer_interval", None)
+                tracker._infer_interval = (now - last_run) if ema is None else 0.7 * ema + 0.3 * (now - last_run)
+        confirm_window = max(confirm_window, 3.0 * getattr(tracker, "_infer_interval", 0.0))
     candidates = []
-    for i, (track_id, xyxy, kxy, kcf) in enumerate(people_from_result(result, tracked=persist) or []):
+    for i, (track_id, xyxy, kxy, kcf) in enumerate(people_from_result(result, tracked=persist, id_offset=id_offset) or []):
         c = None if box_conf is None else float(box_conf[i])
         if confirm_hits > 1 and track_id in tracker.confirmed:
             if c is not None and c < float(person_filter.get("min_confidence", 0.0)):
