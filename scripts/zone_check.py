@@ -950,6 +950,8 @@ def person_filter_from_config(pose_cfg: dict) -> dict:
         "min_keypoint_spread": float(pose_cfg.get("min_keypoint_spread", 0.3)),
         "min_box_px": float(pose_cfg.get("min_box_px", 12)),
         "max_aspect": float(pose_cfg.get("max_box_aspect", 5.0)),
+        "max_bone_frac": float(pose_cfg.get("max_bone_frac", 0.6)),
+        "max_bone_crossings": int(pose_cfg.get("max_bone_crossings", 2)),
         "confirm_hits": int(pose_cfg.get("confirm_hits", 3)),
         "confirm_window_sec": float(pose_cfg.get("confirm_window_sec", 1.5)),
         "nms_iou": float(pose_cfg.get("nms_iou", 0.5)),
@@ -967,6 +969,46 @@ def _sides_agree(kxy, ok, box_w: float) -> bool:
     if abs(shoulder_dx) < min_sep or abs(hip_dx) < min_sep:
         return True
     return (shoulder_dx > 0) == (hip_dx > 0)
+
+
+def _segments_cross(p1, p2, p3, p4) -> bool:
+    def orient(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    d1, d2 = orient(p3, p4, p1), orient(p3, p4, p2)
+    d3, d4 = orient(p1, p2, p3), orient(p1, p2, p4)
+    return ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0))
+
+
+def _skeleton_is_human(kxy, ok, box_w: float, box_h: float, person_filter: dict) -> bool:
+    """Reject scribbled skeletons that objects (lamps, rails, shadows) produce.
+
+    A body's bones are short next to its overall extent and rarely cross each
+    other. A pose fitted onto an object shows very long bones spanning the box
+    and a tangle of crossing lines.
+    """
+    extent = max(box_w, box_h)
+    if extent <= 0:
+        return True
+    pts = np.asarray(kxy, float)
+    bones = [(a, b) for a, b in SKELETON if ok[a] and ok[b]]
+    max_frac = float(person_filter.get("max_bone_frac", 0.0))
+    if max_frac > 0:
+        for a, b in bones:
+            if math.hypot(*(pts[a] - pts[b])) > max_frac * extent:
+                return False
+    max_cross = int(person_filter.get("max_bone_crossings", -1))
+    if max_cross >= 0:
+        crossings = 0
+        for i, (a, b) in enumerate(bones):
+            for c, d in bones[i + 1:]:
+                if len({a, b, c, d}) < 4:
+                    continue  # bones sharing a joint touch by design
+                if _segments_cross(pts[a], pts[b], pts[c], pts[d]):
+                    crossings += 1
+        if crossings > max_cross:
+            return False
+    return True
 
 
 def looks_like_person(box_conf, kcf, person_filter: dict | None, xyxy=None, kxy=None) -> bool:
@@ -1007,6 +1049,8 @@ def looks_like_person(box_conf, kcf, person_filter: dict | None, xyxy=None, kxy=
         if spread < float(person_filter.get("min_keypoint_spread", 0.0)) * max(box_w, box_h):
             return False
         if person_filter.get("require_side_agreement", True) and not _sides_agree(np.asarray(kxy), ok, box_w):
+            return False
+        if not _skeleton_is_human(kxy, ok, box_w, box_h, person_filter):
             return False
     return True
 

@@ -391,6 +391,86 @@ class DetectionOverlayTest(unittest.TestCase):
         self.assertTrue(watcher.box_area_allowed(close_up_box, 100, 100, use_zones=True))
         self.assertTrue(watcher.box_area_allowed(close_up_box, 100, 100, use_zones=False))
 
+    def _splash_watcher(self):
+        return live_server.DrowningWatcher(
+            SimpleNamespace(names={0: "Drowning", 1: "Floating", 2: "Normal", 3: "Swimming"}),
+            {},
+        )
+
+    def test_small_splash_is_not_a_drowning_candidate(self):
+        import numpy as np
+
+        watcher = self._splash_watcher()
+        base = np.zeros((200, 320, 3), np.uint8)
+        watcher._reject_small_splashes([], base, [], 1.0)
+        splash_frame = base.copy()
+        splash_frame[100:106, 100:106] = 255  # tiny bright burst
+        small = {"xyxy": [98.0, 98.0, 108.0, 108.0], "name": "Drowning", "conf": 0.9, "alert": True}
+        person = {"xyxy": [60.0, 40.0, 160.0, 160.0]}
+
+        self.assertEqual(watcher._reject_small_splashes([small], splash_frame, [person], 1.2), [])
+
+    def test_large_thrash_is_kept_as_drowning_candidate(self):
+        import numpy as np
+
+        watcher = self._splash_watcher()
+        base = np.zeros((200, 320, 3), np.uint8)
+        watcher._reject_small_splashes([], base, [], 1.0)
+        thrash_frame = base.copy()
+        thrash_frame[50:150, 70:150] = 255  # big churned region
+        big = {"xyxy": [60.0, 40.0, 160.0, 160.0], "name": "Drowning", "conf": 0.9, "alert": True}
+        swimmer = {"xyxy": [200.0, 40.0, 280.0, 160.0], "name": "Swimming", "conf": 0.9, "alert": False}
+
+        kept = watcher._reject_small_splashes([big, swimmer], thrash_frame, [{"xyxy": big["xyxy"]}], 1.2)
+
+        self.assertEqual([d["name"] for d in kept], ["Drowning", "Swimming"])
+
+    def test_big_but_still_drowning_box_is_rejected(self):
+        import numpy as np
+
+        watcher = self._splash_watcher()
+        frame = np.zeros((200, 320, 3), np.uint8)
+        watcher._reject_small_splashes([], frame, [], 1.0)
+        big = {"xyxy": [60.0, 40.0, 160.0, 160.0], "name": "Drowning", "conf": 0.9, "alert": True}
+
+        self.assertEqual(watcher._reject_small_splashes([big], frame, [{"xyxy": big["xyxy"]}], 1.2), [])
+
+    def test_flat_still_floater_is_not_flagged_as_drowning(self):
+        watcher = live_server.DrowningWatcher(
+            SimpleNamespace(names={0: "Drowning", 1: "Floating", 2: "Normal", 3: "Swimming"}),
+            {"behavior_hold_sec": 2.0, "behavior_min_samples": 3},
+        )
+        flat = {"xyxy": [50.0, 190.0, 325.0, 290.0], "name": "Swimming", "conf": 0.8, "alert": False}
+        flagged = []
+        for i in range(8):
+            flagged = watcher._still_in_water([flat], {}, 0, False, 1.0 + i * 0.5)
+
+        self.assertEqual(flagged, [])
+
+    def test_scribbled_object_skeleton_is_not_a_person(self):
+        from scripts.zone_check import looks_like_person, person_filter_from_config
+
+        pose_filter = person_filter_from_config({
+            "person_confidence": 0.3, "require_upper_body": False,
+            "require_side_agreement": False, "min_keypoints": 3, "min_keypoint_spread": 0.15,
+        })
+        conf = np.full(17, 0.9)
+        box = [0.0, 0.0, 480.0, 160.0]
+
+        # Keypoints zig-zagging end to end across a lamp-shaped box
+        xs = [0, 480, 10, 470, 20, 460, 30, 450, 40, 440, 50, 430, 60, 420, 70, 410, 80]
+        ys = [10, 150, 140, 20, 30, 130, 120, 40, 50, 110, 100, 60, 70, 90, 80, 80, 80]
+        scribble = np.array(list(zip(xs, ys)), dtype=float)
+        self.assertFalse(looks_like_person(0.9, conf, pose_filter, box, scribble))
+
+        # A standing person: compact bones, no tangle
+        person = np.array([
+            (50, 10), (45, 8), (55, 8), (40, 10), (60, 10),
+            (35, 30), (65, 30), (30, 55), (70, 55), (28, 78), (72, 78),
+            (40, 80), (60, 80), (38, 115), (62, 115), (36, 150), (64, 150),
+        ], dtype=float)
+        self.assertTrue(looks_like_person(0.9, conf, pose_filter, [25.0, 0.0, 75.0, 155.0], person))
+
     def test_shared_pose_filter_accepts_horizontal_partial_swimmers(self):
         pose_filter = live_server.person_filter_from_config({
             "person_confidence": 0.3,

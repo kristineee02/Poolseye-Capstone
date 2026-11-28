@@ -91,6 +91,7 @@ export default function GeofenceStage({
 }) {
   const svgRef = useRef(null)
   const [draggingIndex, setDraggingIndex] = useState(null)
+  const [streamFailed, setStreamFailed] = useState(false)
   const draggedRef = useRef(false)
   const dragStartPointsRef = useRef(null)
   const livePointsRef = useRef([])
@@ -160,7 +161,33 @@ export default function GeofenceStage({
     setDraggingIndex(null)
   }
 
+  const showVideo = backgroundMode !== 'layout'
+
   return (
+    <>
+    {showVideo && (
+      // The MJPEG feed must be a real <img>: an SVG <image> does not play multipart streams.
+      <div
+        style={{ position: 'absolute', inset: 0, background: '#10243a', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+      >
+        {backgroundUrl && (
+          <img
+            key={backgroundUrl}
+            src={backgroundUrl}
+            alt="Video frame for zone drawing"
+            draggable={false}
+            onLoad={() => setStreamFailed(false)}
+            onError={() => setStreamFailed(true)}
+            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'fill', pointerEvents: 'none' }}
+          />
+        )}
+        {streamFailed && (
+          <span style={{ position: 'relative', color: '#cfe3f5', fontSize: 12, textAlign: 'center', padding: 16 }}>
+            Cannot load the video from the stream server. Check that live_server.py is running and reachable.
+          </span>
+        )}
+      </div>
+    )}
     <svg
       ref={svgRef}
       viewBox={`0 0 ${STAGE_W} ${STAGE_H}`}
@@ -169,7 +196,7 @@ export default function GeofenceStage({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerLeave={handlePointerUp}
-      style={{ cursor: readOnly ? 'default' : mode === 'add' ? 'crosshair' : 'default' }}
+      style={{ position: 'relative', cursor: readOnly ? 'default' : mode === 'add' && activeZone ? 'crosshair' : 'default' }}
     >
       <defs>
         <linearGradient id="ge-water" x1="0" y1="0" x2="0" y2="1">
@@ -197,6 +224,7 @@ export default function GeofenceStage({
         </clipPath>
       </defs>
 
+      {backgroundMode === 'layout' && (<g>
       {/* Deck */}
       <rect x="0" y="0" width={STAGE_W} height={STAGE_H} fill="url(#ge-deck)" />
 
@@ -248,6 +276,7 @@ export default function GeofenceStage({
         fontSize="12" fontWeight="700" textAnchor="middle" opacity="0.5" letterSpacing="2">
         MAIN POOL — SAFETY GEOFENCE
       </text>
+      </g>)}
 
       {/* The preview pool follows the saved outer-zone geometry instead of staying rectangular. */}
       {backgroundMode === 'layout' && adaptiveBounds && (
@@ -295,15 +324,6 @@ export default function GeofenceStage({
           </text>
           <text x={adaptiveBounds.left + 24} y={adaptiveBounds.bottom - 17} fill="#fff" fontFamily="Inter, sans-serif" fontSize="10" opacity="0.7">SHALLOW</text>
           <text x={adaptiveBounds.right - 24} y={adaptiveBounds.bottom - 17} fill="#fff" fontFamily="Inter, sans-serif" fontSize="10" textAnchor="end" opacity="0.7">DEEP</text>
-        </g>
-      )}
-
-      {backgroundMode !== 'layout' && (
-        <g>
-          <rect x="0" y="0" width={STAGE_W} height={STAGE_H} fill="#10243a" />
-          {backgroundUrl && (
-            <image href={backgroundUrl} x="0" y="0" width={STAGE_W} height={STAGE_H} preserveAspectRatio="none" />
-          )}
         </g>
       )}
 
@@ -358,5 +378,6 @@ export default function GeofenceStage({
         </g>
       )}
     </svg>
+    </>
   )
 }

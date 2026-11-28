@@ -106,8 +106,11 @@ _event_quiet_sec = 120.0
 _event_last_seen: dict[tuple, float] = {}  # (event name, source kind, stable person id) -> last detection
 # Keep the live MJPEG close to capture; lower = snappier hosted feed, slight box drift risk.
 MAX_DISPLAY_DELAY_SEC = 1.0
-# Uploaded files play on a short fixed lag so pose lag does not stutter the MJPEG feed.
-VIDEO_DISPLAY_DELAY_SEC = 0.12
+# Uploaded files play behind capture by however long the models need, so frames
+# are shown at an even pace instead of freezing and then bursting. The floor is a
+# small fixed lag; the ceiling bounds how far playback may trail the file clock.
+VIDEO_DISPLAY_DELAY_SEC = 0.35
+VIDEO_MAX_DISPLAY_DELAY_SEC = 2.5
 VIDEO_MAX_STREAM_FPS = 20.0
 ACTIVITY_SHOW_SEC = 1.0
 ACTIVITY_POSE_SHOW_SEC = 0.5
@@ -674,6 +677,7 @@ class DrowningWatcher:
         self.behavior_travel = float(cfg.get("behavior_max_travel", 0.35))
         self.behavior_aspect = float(cfg.get("behavior_min_aspect", 0.9))
         self.behavior_min_samples = max(2, int(cfg.get("behavior_min_samples", 3)))
+        self.behavior_flat = bool(cfg.get("behavior_flat_drowning", False))
         self.floating_relabel = bool(cfg.get("floating_relabel_enabled", False))
         self.water_classes = {str(c).lower() for c in cfg.get("water_classes", ["Swimming", "Drowning", "Floating"])}
         self.activity_names = {
@@ -694,6 +698,19 @@ class DrowningWatcher:
         self.drowning_confirm_hits = max(1, int(cfg.get("drowning_confirm_hits", 3)))
         self.drowning_class_conf = float(cfg.get("drowning_class_confidence", max(self.conf, 0.3)))
         self.class_switch_margin = max(1.0, float(cfg.get("class_switch_margin", 1.2)))
+        # Splash gate: a "Drowning" call only counts when it is a big, sustained
+        # thrash. Small splashes are short, small, and move few pixels.
+        self.splash_filter = bool(cfg.get("splash_filter_enabled", True))
+        self.splash_min_person_ratio = float(cfg.get("splash_min_person_ratio", 0.45))
+        self.splash_min_area_frac = float(cfg.get("splash_min_area_frac", 0.003))
+        self.splash_min_motion = float(cfg.get("splash_min_motion_frac", 0.08))
+        self.splash_min_changed_px = float(cfg.get("splash_min_changed_area_frac", 0.0015))
+        self.splash_pixel_delta = int(cfg.get("splash_pixel_delta", 22))
+        # A flat box is usually a floater; only a much stronger thrash makes it a drowning call.
+        self.splash_flat_motion_mult = float(cfg.get("splash_flat_motion_mult", 2.5))
+        self._prev_gray = None
+        self._prev_gray_at = 0.0
+        self._motion_acc = None
         self._latches: list[dict] = []
         self.boxes: list[dict] = []
         self.labels: list[dict] = []
@@ -725,6 +742,71 @@ class DrowningWatcher:
             self._tracks.clear()
             self._class_tracks.clear()
             self._latches.clear()
+            self._prev_gray = None
+            self._prev_gray_at = 0.0
+            self._motion_acc = None
+
+    def _update_motion(self, frame, now: float):
+        """Boolean mask (downscaled) of pixels that changed over the last ~2 inferred frames."""
+        h, w = frame.shape[:2]
+        scale = min(1.0, 320.0 / max(1, w))
+        small = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        prev = self._prev_gray
+        stale = prev is None or prev.shape != gray.shape or now - self._prev_gray_at > 1.5
+        self._prev_gray, self._prev_gray_at = gray, now
+        if stale:
+            self._motion_acc = np.zeros(gray.shape, np.float32)
+            return None, scale
+        changed = (cv2.absdiff(gray, prev) > self.splash_pixel_delta).astype(np.float32)
+        if self._motion_acc is None or self._motion_acc.shape != changed.shape:
+            self._motion_acc = np.zeros(changed.shape, np.float32)
+        self._motion_acc = self._motion_acc * 0.5 + changed
+        return self._motion_acc >= 0.5, scale
+
+    def _min_person_area(self, reports: list, w: int, h: int) -> float:
+        """Smallest box area that can be a swimmer rather than a splash or droplets."""
+        areas = sorted(
+            max(0.0, float(r["xyxy"][2]) - float(r["xyxy"][0])) * max(0.0, float(r["xyxy"][3]) - float(r["xyxy"][1]))
+            for r in reports if r.get("xyxy") is not None
+        )
+        person_area = areas[len(areas) // 2] if areas else 0.0
+        min_area = self.splash_min_area_frac * w * h
+        if person_area > 0:
+            min_area = max(min_area * 0.5, self.splash_min_person_ratio * person_area)
+        return min_area
+
+    def _reject_small_splashes(self, detections: list, frame, reports: list, now: float) -> list:
+        """Drop model "Drowning" boxes that are too small or too still to be a real thrash."""
+        motion, scale = self._update_motion(frame, now)
+        if not any(d["name"] == "Drowning" for d in detections):
+            return detections
+        h, w = frame.shape[:2]
+        min_area = self._min_person_area(reports, w, h)
+        kept = []
+        for d in detections:
+            if d["name"] != "Drowning":
+                kept.append(d)
+                continue
+            x1, y1, x2, y2 = d["xyxy"]
+            if (x2 - x1) * (y2 - y1) < min_area:
+                continue  # small splash / droplets
+            if motion is None:
+                continue  # no previous frame yet; cannot judge the motion
+            bw, bh = x2 - x1, y2 - y1
+            sx1, sy1 = int(max(0, (x1 - 0.15 * bw) * scale)), int(max(0, (y1 - 0.15 * bh) * scale))
+            sx2, sy2 = int(math.ceil((x2 + 0.15 * bw) * scale)), int(math.ceil((y2 + 0.15 * bh) * scale))
+            region = motion[sy1:sy2, sx1:sx2]
+            if region.size == 0:
+                continue
+            changed = float(region.sum())
+            frame_px = float(motion.shape[0] * motion.shape[1])
+            flat = bw >= self.floating_aspect * max(1.0, bh)
+            need_motion = self.splash_min_motion * (self.splash_flat_motion_mult if flat else 1.0)
+            if region.mean() < need_motion or changed / frame_px < self.splash_min_changed_px:
+                continue  # little churn: ripple or small splash, not a big thrash
+            kept.append(d)
+        return kept
 
     def start(self, pose_model, kpt_conf: float, person_filter: dict | None = None):
         self._pose_model, self._kpt_conf = pose_model, kpt_conf
@@ -866,9 +948,17 @@ class DrowningWatcher:
             aspect_hw = sorted(h[4] / h[3] for h in window)[len(window) // 2]
             aspect_wh = width / size
             upright_still = travel <= self.behavior_travel and aspect_hw >= self.behavior_aspect
-            # Face-down / floating flat and barely moving — classic passive drowning pose.
-            flat_still = travel <= self.behavior_travel and aspect_wh >= self.floating_aspect
+            # A person lying flat and still is far more often floating on the water
+            # than drowning, so this is off unless explicitly enabled.
+            flat_still = (
+                self.behavior_flat
+                and travel <= self.behavior_travel
+                and aspect_wh >= self.floating_aspect
+            )
             if not (upright_still or flat_still):
+                continue
+            # The activity model already says this person is floating — respect that.
+            if str(tr["last"].get("name", "")).lower() == "floating":
                 continue
             x1, y1, x2, y2 = tr["box"]
             if pool_drawn and classify_zone((x1 + x2) / 2, y2, zones_px, orange_px) == "clear":
@@ -1065,6 +1155,8 @@ class DrowningWatcher:
             d for d in detections
             if self.box_area_allowed(d["xyxy"], w, h, use_zones)
         ]
+        if self.splash_filter:
+            detections = self._reject_small_splashes(detections, frame, reports, now)
         if self.floating_relabel:
             self._relabel_floating(detections, zones_px, orange_px, use_zones)
         detections = [d for d in detections if d["conf"] >= min_conf]
@@ -1083,7 +1175,16 @@ class DrowningWatcher:
                 labels.append(box)
 
         if self.behavior:
-            for box in self._still_in_water(water, zones_px, orange_px, use_zones, now):
+            if self.splash_filter:
+                # A small still blob in the water is a splash/foam patch, not a swimmer.
+                min_area = self._min_person_area(reports, w, h)
+                water_for_behavior = [
+                    b for b in water
+                    if (b["xyxy"][2] - b["xyxy"][0]) * (b["xyxy"][3] - b["xyxy"][1]) >= min_area
+                ]
+            else:
+                water_for_behavior = water
+            for box in self._still_in_water(water_for_behavior, zones_px, orange_px, use_zones, now):
                 if box["alert"]:
                     box["behavior"] = True
                     continue
@@ -1352,7 +1453,7 @@ class FrameGrabber:
             target_fps = min(max(float(publish_fps), 1.0), src_fps, VIDEO_MAX_STREAM_FPS)
             self._frame_interval = 1.0 / src_fps
             self._publish_interval = 1.0 / target_fps
-            history_secs = max(2.0, VIDEO_DISPLAY_DELAY_SEC + 1.5)
+            history_secs = max(2.0, VIDEO_MAX_DISPLAY_DELAY_SEC + 1.5)
             self._history: deque = deque(maxlen=max(24, int(target_fps * history_secs)))
             self.source_fps = src_fps
             self.publish_fps = target_fps
@@ -2230,6 +2331,15 @@ def capture_loop(cfg: dict):
                     _open_unsupervised[pid] = {"id": pid, "zone": zone, "zone_label": zone_label}
                 digest_supervision = True
 
+        # Unsupervised only applies in the yellow zone: someone who walked from
+        # yellow into red/orange is no longer part of the unsupervised roster.
+        if reports and not after_hours_now():
+            with _digest_lock:
+                for r in reports:
+                    if r.get("zone") in ("red", "orange"):
+                        if _open_unsupervised.pop(stable_person_id(r["id"]), None) is not None:
+                            digest_supervision = True
+
         for r in reports:
             if r.get("event") and logged(push_event(r["id"], r["zone"], r["event"], bool(r.get("is_alert")))):
                 print(
@@ -2525,6 +2635,23 @@ def capture_loop(cfg: dict):
                 if now - delay_logged_at >= 30:
                     print(f"[stream] feed shown {delay * 1000:.0f} ms behind capture so boxes match each frame")
                     delay_logged_at = now
+            elif kind == "video" and len(snapshot) >= 2 and snapshot[-1]["seq"] != newest_result_seq:
+                newest_result_seq = snapshot[-1]["seq"]
+                # A frame can only be shown once an inference at or after it is done, so
+                # the lag must cover both the model latency and the gap between inferred
+                # frames. Track the worst of the last few so playback never runs dry.
+                recent = [r for r in snapshot[-5:] if r.get("epoch") == snapshot[-1].get("epoch")]
+                needed = VIDEO_DISPLAY_DELAY_SEC
+                for prev, cur in zip(recent, recent[1:]):
+                    needed = max(
+                        needed,
+                        (cur["ready_at"] - cur["ts"]) + (cur["ts"] - prev["ts"]) + publish_interval,
+                    )
+                # Rise at once, ease back down slowly so the lag does not oscillate.
+                delay = min(VIDEO_MAX_DISPLAY_DELAY_SEC, max(needed, 0.97 * delay + 0.03 * needed))
+                if now - delay_logged_at >= 30:
+                    print(f"[stream] upload shown {delay * 1000:.0f} ms behind the file clock for even playback")
+                    delay_logged_at = now
 
             # Both CCTV and uploaded video may advance only as far as the newest
             # pose result. This keeps every displayed frame paired with boxes,
@@ -2710,7 +2837,12 @@ def events():
                 "foot": r.get("foot"),
                 "foot_source": r.get("source"),
                 "supervision": r.get("supervision_status"),
-                "supervision_data": r.get("supervision_data") or {},
+                # People outside the yellow check zone carry no supervision status at all.
+                "supervision_data": (
+                    {}
+                    if (r.get("supervision_data") or {}).get("status") == "outside"
+                    else r.get("supervision_data") or {}
+                ),
             }
             for r in reports
         ],

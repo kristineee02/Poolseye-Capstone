@@ -85,6 +85,22 @@
   touch-action: none;
 }
 
+.editor-stage-wrap > .geofence-stage-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 2;
+  max-width: 90%;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgba(10, 25, 41, 0.78);
+  color: #fff;
+  font-size: 12px;
+  text-align: center;
+  pointer-events: none;
+}
+
 .editor-stage-wrap > .zone-list-empty {
   height: 100%;
   display: flex;

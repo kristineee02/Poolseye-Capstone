@@ -277,21 +277,23 @@ export default function GeofenceEditorPage() {
             </header>
 
             <div className="editor-stage-wrap">
-              {activeZone ? (
-                <GeofenceStage
-                  zones={visibleZones}
-                  activeZoneId={activeZoneId}
-                  mode={mode}
-                  backgroundMode={frameSource}
-                  backgroundUrl={frameSource === 'live' ? `${STREAM_BASE}/stream` : ''}
-                  showGrid={showGrid}
-                  layoutZones={zones}
-                  readOnly={isPreview}
-                  onUpdateZonePoints={applyZonePoints}
-                  onCommitZonePoints={commitZonePoints}
-                />
-              ) : (
-                <div className="zone-list-empty">No zone selected. Add a Yellow, Orange, or Red zone to start drawing.</div>
+              {/* Always mount the stage so the video shows even before any zone exists. */}
+              <GeofenceStage
+                zones={visibleZones}
+                activeZoneId={activeZoneId}
+                mode={mode}
+                backgroundMode={frameSource}
+                backgroundUrl={frameSource === 'live' ? `${STREAM_BASE}/stream` : ''}
+                showGrid={showGrid}
+                layoutZones={zones}
+                readOnly={isPreview}
+                onUpdateZonePoints={applyZonePoints}
+                onCommitZonePoints={commitZonePoints}
+              />
+              {!activeZone && (
+                <div className="geofence-stage-hint">
+                  No zone selected. Add a Yellow, Orange, or Red zone from the panel to start drawing.
+                </div>
               )}
             </div>
 
