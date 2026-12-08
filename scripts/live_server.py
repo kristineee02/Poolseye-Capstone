@@ -660,6 +660,7 @@ class DrowningWatcher:
         self.interval = 1.0 / max(0.2, float(cfg.get("max_infer_fps", 2)))
         self.hold_sec = float(cfg.get("hold_sec", 3.0))
         self.gap_sec = float(cfg.get("gap_sec", 1.5))
+        self._base_gap_sec = self.gap_sec
         self.rearm_sec = float(cfg.get("rearm_sec", 60.0))
         self.match_iou = float(cfg.get("match_iou", 0.2))
         wanted = {str(c).lower() for c in cfg.get("alert_classes", ["Drowning"])}
@@ -710,6 +711,12 @@ class DrowningWatcher:
         self.water_hue_max = int(cfg.get("water_hue_max", 130))
         self.latch_sec = float(cfg.get("drowning_latch_sec", 5.0))
         self.class_window = max(0.5, float(cfg.get("class_window_sec", 2.0)))
+        self._base_latch_sec = self.latch_sec
+        self._base_class_window = self.class_window
+        # Measured seconds between drowning-model runs. On a slow CPU this is
+        # well above max_infer_fps, and fixed windows shorter than it expire
+        # every track before a second vote arrives.
+        self._infer_dt = self.interval
         self.class_confirm_hits = max(1, int(cfg.get("class_confirm_hits", 2)))
         # Drowning has its own confirmation requirement. Do not silently force
         # it up to the generic class hit count; the configured one-hit critical
@@ -765,6 +772,17 @@ class DrowningWatcher:
             self._prev_gray_at = 0.0
             self._motion_acc = None
             self._move_tracks.clear()
+            self._infer_dt = self.interval
+            self._adapt_windows()
+
+    def _adapt_windows(self):
+        """Stretch the time windows so they always span enough model runs."""
+        dt = self._infer_dt
+        hits = max(self.class_confirm_hits, self.drowning_confirm_hits)
+        # The vote window must hold `hits` runs; a track or streak survives one missed run.
+        self.class_window = max(self._base_class_window, hits * dt + 0.25)
+        self.gap_sec = max(self._base_gap_sec, 2.2 * dt)
+        self.latch_sec = max(self._base_latch_sec, 2.0 * dt)
 
     def _update_motion(self, frame, now: float):
         """Boolean mask (downscaled) of pixels that changed over the last ~2 inferred frames."""
@@ -773,7 +791,9 @@ class DrowningWatcher:
         small = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
         gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
         prev = self._prev_gray
-        stale = prev is None or prev.shape != gray.shape or now - self._prev_gray_at > 1.5
+        # Scale with the measured run interval: with a fixed 1.5 s limit a slow
+        # CPU never had a usable previous frame and every Drowning box was dropped.
+        stale = prev is None or prev.shape != gray.shape or now - self._prev_gray_at > max(1.5, 2.2 * self._infer_dt)
         self._prev_gray, self._prev_gray_at = gray, now
         if stale:
             self._motion_acc = np.zeros(gray.shape, np.float32)
@@ -1196,7 +1216,14 @@ class DrowningWatcher:
                 continue
 
             stable_confidences = [confidence for _, name, confidence in history if name == stable]
-            stable_conf = sum(stable_confidences) / len(stable_confidences)
+            if stable_confidences:
+                stable_conf = sum(stable_confidences) / len(stable_confidences)
+                track["stable_conf"] = stable_conf
+            else:
+                # The settled class has no votes left in this window (slow
+                # inference). Keep its last confidence instead of dividing by zero,
+                # which used to throw away the whole inference cycle.
+                stable_conf = track.get("stable_conf", float(detection["conf"]))
             # Use drowning_class_conf so a confirmed Drowning label can arm the
             # alert/siren path even when overall confidence_threshold is higher.
             drowning_alert = (
@@ -1280,6 +1307,10 @@ class DrowningWatcher:
         """Return {id, zone, conf} for each person whose distress just outlasted hold_sec."""
         if now - self._last_run < self.interval:
             return []
+        dt = now - self._last_run
+        if 0 < dt <= 6.0:  # ignore pauses (video restarts, stalls)
+            self._infer_dt = 0.6 * self._infer_dt + 0.4 * dt
+            self._adapt_windows()
         self._last_run = now
 
         min_conf = min(self.conf, self.display_conf) if self.show_all else self.conf
@@ -1332,7 +1363,9 @@ class DrowningWatcher:
         )
         detections = [d for d in detections if d["conf"] >= min_conf]
         kept = []
-        for box in sorted(detections, key=lambda b: b["conf"], reverse=True):
+        # A Drowning box is kept even when a higher-confidence Floating/Normal box
+        # covers the same person; otherwise the safer label always lost.
+        for box in sorted(detections, key=lambda b: (b["name"] == "Drowning", b["conf"]), reverse=True):
             if not any(_box_overlap_of_smaller(box["xyxy"], k["xyxy"]) >= self.duplicate_overlap for k in kept):
                 kept.append(box)
         kept = self._stabilize_detections(kept, now)
