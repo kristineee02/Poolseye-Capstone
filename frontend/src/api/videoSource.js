@@ -17,6 +17,7 @@ export function uploadVideo(file, onProgress) {
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', `${STREAM_BASE}/upload`)
+    xhr.setRequestHeader('ngrok-skip-browser-warning', 'true')
     const token = adminToken()
     if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
 
@@ -42,8 +43,7 @@ export async function returnToLiveFeed() {
   try {
     const res = await fetch(`${STREAM_BASE}/source/live`, {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    })
+      headers: { ...streamHeaders, ...(token ? { Authorization: `Bearer ${token}` } : {}) },    })
     const data = await res.json().catch(() => ({}))
     if (!res.ok) return { ok: false, error: data.error || `Request failed (${res.status})` }
     return { ok: true, ...data }

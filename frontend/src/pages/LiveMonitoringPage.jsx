@@ -36,8 +36,7 @@ export default function LiveMonitoringPage({ onNavigate }) {
   useEffect(() => {
     // Shown once per browser session; reset when the stream server is reachable again
     const timeout = setTimeout(() => {
-      fetch(`${STREAM_BASE}/health`, { cache: 'no-store' })
-        .then((res) => {
+      fetch(`${STREAM_BASE}/health`, { cache: 'no-store', headers: streamHeaders })        .then((res) => {
           if (res.ok) setOfflineNoticeShown(false)
         })
         .catch(() => {

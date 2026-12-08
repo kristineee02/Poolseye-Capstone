@@ -24,8 +24,7 @@ async function probeStream() {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
   try {
-    const res = await fetch(`${STREAM_BASE}/health`, { cache: 'no-store', signal: controller.signal })
-    if (!res.ok) return { kind: 'http', status: res.status }
+    const res = await fetch(`${STREAM_BASE}/health`, { cache: 'no-store', signal: controller.signal, headers: streamHeaders })    if (!res.ok) return { kind: 'http', status: res.status }
     const data = await res.json().catch(() => ({}))
     return { kind: data?.has_frame ? 'ok' : 'no-frame', data }
   } catch (err) {
