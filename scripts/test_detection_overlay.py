@@ -435,6 +435,72 @@ class DetectionOverlayTest(unittest.TestCase):
 
         self.assertEqual(watcher._reject_small_splashes([big], frame, [{"xyxy": big["xyxy"]}], 1.2), [])
 
+    def test_each_drowning_episode_gets_its_own_alert_id(self):
+        live_server.reset_people()
+        person = [{"id": 2, "zone": "yellow", "conf": 0.6}]
+        with patch.object(live_server, "sync_event_to_backend"):
+            first = live_server.push_category_digest("drowning", "POSSIBLE_DROWNING", person)
+            cleared = live_server.push_category_digest("drowning", "POSSIBLE_DROWNING", [], clear=True)
+            time.sleep(0.002)
+            second = live_server.push_category_digest("drowning", "POSSIBLE_DROWNING", person)
+        live_server.reset_people()
+
+        self.assertTrue(first["is_alert"])
+        # The clear closes the same episode the backend opened.
+        self.assertEqual(cleared["id"], first["id"])
+        self.assertEqual(cleared["status"], "resolved")
+        self.assertTrue(second["is_alert"])
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertTrue(second["id"].startswith("digest-drowning-"))
+
+    def test_roster_skips_a_streak_that_never_fired(self):
+        watcher = self._splash_watcher()
+        now = time.time()
+        watcher._streaks[2] = [now - watcher.hold_sec - 1.0, now]
+        watcher._streak_info[2] = {"zone": "yellow", "conf": 0.4}
+
+        self.assertEqual(watcher.open_alert_people(), [])
+
+    def test_open_drowning_roster_keeps_the_detected_zone(self):
+        watcher = self._splash_watcher()
+        now = time.time()
+        watcher._streaks[2] = [now - watcher.hold_sec - 1.0, now]
+        watcher._streak_info[2] = {"zone": "clear", "conf": 0.51}
+        watcher._fired[2] = now
+
+        (person,) = watcher.open_alert_people()
+
+        self.assertEqual(person["zone"], "clear")
+        self.assertEqual(person["zone_label"], live_server.ZONE_LABEL["clear"])
+        self.assertEqual(person["conf"], 0.51)
+
+    def test_stable_class_without_votes_in_window_does_not_crash(self):
+        # Track gap longer than the vote window, as on a slow CPU.
+        watcher = live_server.DrowningWatcher(
+            SimpleNamespace(names={0: "Drowning", 1: "Floating", 2: "Normal", 3: "Swimming"}),
+            {"gap_sec": 3.0, "class_window_sec": 2.0},
+        )
+        box = [10.0, 10.0, 60.0, 60.0]
+        for t in (1.0, 1.4):
+            watcher._stabilize_detections([{"xyxy": box, "name": "Floating", "conf": 0.7, "alert": False}], t)
+        # Only Normal votes left in the window: the settled Floating label has none.
+        result = watcher._stabilize_detections(
+            [{"xyxy": box, "name": "Normal", "conf": 0.3, "alert": False}], 1.4 + watcher.class_window + 0.1
+        )
+
+        self.assertEqual(result[0]["name"], "Floating")
+        self.assertEqual(result[0]["conf"], 0.7)
+
+    def test_time_windows_stretch_to_a_slow_inference_rate(self):
+        watcher = self._splash_watcher()
+        watcher._infer_dt = 2.6
+        watcher._adapt_windows()
+
+        hits = max(watcher.class_confirm_hits, watcher.drowning_confirm_hits)
+        self.assertGreaterEqual(watcher.class_window, hits * 2.6)
+        self.assertGreater(watcher.gap_sec, 2.6)
+        self.assertGreater(watcher.latch_sec, 2.6)
+
     def test_flat_still_floater_is_not_flagged_as_drowning(self):
         watcher = live_server.DrowningWatcher(
             SimpleNamespace(names={0: "Drowning", 1: "Floating", 2: "Normal", 3: "Swimming"}),

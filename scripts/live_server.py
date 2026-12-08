@@ -194,6 +194,10 @@ _digest_lock = threading.Lock()
 _open_unsupervised: dict[int, dict] = {}  # person id -> {zone, zone_label}
 _open_drowning: dict[int, dict] = {}  # person id -> {zone, zone_label, conf}
 _digest_signature: dict[str, str] = {}  # category -> last pushed signature
+# Digest slot -> id of the episode now open. Each new episode (after an
+# "All clear") gets its own id, so a later drowning is a new alert everywhere
+# instead of an update to an old row the dashboard has already seen.
+_digest_episode: dict[str, str] = {}
 
 
 def _camera_id() -> str:
@@ -235,7 +239,7 @@ def push_category_digest(
     camera = _camera_id()
     zone_key = str(zone_hint or next((p.get("zone") for p in people if p.get("zone")), "pool"))
     digest_slot = category if category == "drowning" else f"{category}:{zone_key}"
-    digest_id = f"digest-{category}-{camera}" if category == "drowning" else f"digest-{category}-{camera}-{zone_key}"
+    base_id = f"digest-{category}-{camera}" if category == "drowning" else f"digest-{category}-{camera}-{zone_key}"
     meta_catalog = EVENT_CATALOG.get(event_name, {})
     now = datetime.now(SITE_TZ)
     source_label = "Uploaded video" if camera == UPLOAD_CAMERA_ID else camera
@@ -246,6 +250,8 @@ def push_category_digest(
             if prev == "clear":
                 return None
             _digest_signature[digest_slot] = "clear"
+            # The clear carries the episode's id: the backend matches it by id.
+            digest_id = _digest_episode.pop(digest_slot, None) or base_id
         entry = {
             "id": digest_id,
             "type": meta_catalog.get("type", "info"),
@@ -281,6 +287,10 @@ def push_category_digest(
         if _digest_signature.get(digest_slot) == signature:
             return None
         _digest_signature[digest_slot] = signature
+        digest_id = _digest_episode.get(digest_slot)
+        if digest_id is None:
+            digest_id = f"{base_id}-{int(now.timestamp() * 1000)}"
+            _digest_episode[digest_slot] = digest_id
 
     if category == "drowning":
         title = "Possible Drowning" if len(ids) == 1 else f"Possible drowning · {len(ids)} people"
@@ -568,6 +578,7 @@ def reset_people():
         _open_unsupervised.clear()
         _open_drowning.clear()
         _digest_signature.clear()
+        _digest_episode.clear()
 
 
 def stable_person_id(track_id: int) -> int:
@@ -743,6 +754,7 @@ class DrowningWatcher:
         self.poses: list[dict] = []
         self.boxes_at = 0.0
         self._streaks: dict[int, list[float]] = {}  # person id -> [first_seen, last_seen]
+        self._streak_info: dict[int, dict] = {}  # person id -> last {zone, conf} seen in the streak
         self._fired: dict[int, float] = {}
         self._tracks: dict[int, dict] = {}  # water box track id -> {"box", "history", "seen"}
         self._next_track = 1
@@ -764,6 +776,7 @@ class DrowningWatcher:
             self._result = None
             self.boxes, self.labels, self.poses, self.boxes_at = [], [], [], 0.0
             self._streaks.clear()
+            self._streak_info.clear()
             self._fired.clear()
             self._tracks.clear()
             self._class_tracks.clear()
@@ -890,11 +903,17 @@ class DrowningWatcher:
                 continue
             if now - started < self.hold_sec:
                 continue
+            # Only people the detector actually confirmed in this streak. Wall-clock
+            # time alone used to raise a digest that cleared on the next run.
+            if self._fired.get(pid, -1e9) < started:
+                continue
+            info = self._streak_info.get(pid) or {}
+            zone = info.get("zone")
             open_people.append({
                 "id": int(pid),
-                "zone": "orange",
-                "zone_label": ZONE_LABEL.get("orange", "Deep pool"),
-                "conf": None,
+                "zone": zone,
+                "zone_label": ZONE_LABEL.get(zone, zone) if zone else None,
+                "conf": info.get("conf"),
             })
         return open_people
 
@@ -1430,6 +1449,7 @@ class DrowningWatcher:
 
         for pid in [p for p, (_, last) in self._streaks.items() if now - last > self.gap_sec]:
             del self._streaks[pid]
+            self._streak_info.pop(pid, None)
 
         flagged = []
         for pid, hit in seen.items():
@@ -1438,6 +1458,7 @@ class DrowningWatcher:
                 continue
             streak = self._streaks.setdefault(pid, [now, now])
             streak[1] = now
+            self._streak_info[pid] = {"zone": hit.get("zone"), "conf": hit.get("conf")}
             if now - streak[0] < self.hold_sec:
                 continue
             if now - self._fired.get(pid, -1e9) < self.rearm_sec:

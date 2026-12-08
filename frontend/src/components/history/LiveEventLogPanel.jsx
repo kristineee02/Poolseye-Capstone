@@ -9,6 +9,10 @@ const EVENTS_URL = `${STREAM_BASE}/events`
 const POLL_MS = 1500
 const MAX_VISIBLE = 40
 
+// A digest keeps its id while it is updated and when it clears, so the id alone
+// does not identify one log entry.
+const entryKey = (evt) => `${evt.id}:${evt.ts ?? ''}:${evt.status ?? ''}`
+
 export default function LiveEventLogPanel({ onNewAlert }) {
   const [events, setEvents] = useState([])
   const [online, setOnline] = useState(false)
@@ -31,8 +35,9 @@ export default function LiveEventLogPanel({ onNewAlert }) {
 
       // Events already in the log when the page opens are history, not new alerts.
       for (const evt of next) {
-        if (seenIds.current.has(evt.id)) continue
-        seenIds.current.add(evt.id)
+        const key = entryKey(evt)
+        if (seenIds.current.has(key)) continue
+        seenIds.current.add(key)
         if (primed.current && evt.is_alert && typeof onNewAlert === 'function') {
           onNewAlert(evt)
         }
@@ -40,7 +45,7 @@ export default function LiveEventLogPanel({ onNewAlert }) {
       primed.current = true
       // Cap memory of seen ids
       if (seenIds.current.size > 200) {
-        const keep = next.map((e) => e.id)
+        const keep = next.map(entryKey)
         seenIds.current = new Set(keep)
       }
 
@@ -89,7 +94,7 @@ export default function LiveEventLogPanel({ onNewAlert }) {
           </div>
         ) : (
           events.map((event) => (
-            <EventRow key={event.id} event={event} showStatus onOpen={(e) => setOpenId(e.id)} />
+            <EventRow key={entryKey(event)} event={event} showStatus onOpen={(e) => setOpenId(e.id)} />
           ))
         )}
       </div>
