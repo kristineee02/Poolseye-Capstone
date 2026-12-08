@@ -453,20 +453,62 @@ class DetectionOverlayTest(unittest.TestCase):
         self.assertNotEqual(second["id"], first["id"])
         self.assertTrue(second["id"].startswith("digest-drowning-"))
 
+    def test_drowning_alert_survives_pose_id_flips(self):
+        class _T:
+            def __init__(self, values):
+                self.values = np.array(values)
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self.values
+
+        box = [100.0, 100.0, 180.0, 220.0]
+
+        class _FakeModel:
+            names = {0: "Drowning", 1: "Floating", 2: "Normal", 3: "Swimming"}
+
+            def predict(self, *_args, **_kwargs):
+                return [SimpleNamespace(boxes=_Boxes())]
+
+        class _Boxes:
+            xyxy, cls, conf = _T([box]), _T([0]), _T([0.6])
+
+            def __len__(self):
+                return 1
+
+        watcher = live_server.DrowningWatcher(
+            _FakeModel(),
+            {"splash_filter_enabled": False, "behavior_enabled": False, "hold_sec": 3.0,
+             "max_infer_fps": 2, "drowning_confirm_hits": 2},
+        )
+        zcfg = {key: {"enabled": False, "points": []} for key in ("yellow", "red", "orange")}
+        frame = np.zeros((360, 640, 3), np.uint8)
+        # The pose tracker gives the same swimmer a different id, or none, on each run.
+        owners = [1, None, 1000004, 1, None, 1000004, 1, None, 1, 1]
+        fired = []
+        for step, owner in enumerate(owners):
+            reports = [] if owner is None else [{"id": owner, "zone": "orange", "xyxy": box}]
+            fired += watcher.update(frame, reports, zcfg, 100.0 + step * 0.5, use_zones=False)
+
+        self.assertEqual(len(fired), 1)
+        self.assertGreater(fired[0]["id"], 0)
+
     def test_roster_skips_a_streak_that_never_fired(self):
         watcher = self._splash_watcher()
         now = time.time()
-        watcher._streaks[2] = [now - watcher.hold_sec - 1.0, now]
-        watcher._streak_info[2] = {"zone": "yellow", "conf": 0.4}
+        watcher._streaks["a7"] = [now - watcher.hold_sec - 1.0, now]
+        watcher._streak_info["a7"] = {"id": 2, "zone": "yellow", "conf": 0.4}
 
         self.assertEqual(watcher.open_alert_people(), [])
 
     def test_open_drowning_roster_keeps_the_detected_zone(self):
         watcher = self._splash_watcher()
         now = time.time()
-        watcher._streaks[2] = [now - watcher.hold_sec - 1.0, now]
-        watcher._streak_info[2] = {"zone": "clear", "conf": 0.51}
-        watcher._fired[2] = now
+        watcher._streaks["a7"] = [now - watcher.hold_sec - 1.0, now]
+        watcher._streak_info["a7"] = {"id": 2, "zone": "clear", "conf": 0.51}
+        watcher._fired["a7"] = now
 
         (person,) = watcher.open_alert_people()
 

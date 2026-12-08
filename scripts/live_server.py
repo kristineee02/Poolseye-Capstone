@@ -753,8 +753,8 @@ class DrowningWatcher:
         self.labels: list[dict] = []
         self.poses: list[dict] = []
         self.boxes_at = 0.0
-        self._streaks: dict[int, list[float]] = {}  # person id -> [first_seen, last_seen]
-        self._streak_info: dict[int, dict] = {}  # person id -> last {zone, conf} seen in the streak
+        self._streaks: dict[str, list[float]] = {}  # drowning track key -> [first_seen, last_seen]
+        self._streak_info: dict[str, dict] = {}  # track key -> last {id, zone, conf} seen in the streak
         self._fired: dict[int, float] = {}
         self._tracks: dict[int, dict] = {}  # water box track id -> {"box", "history", "seen"}
         self._next_track = 1
@@ -898,19 +898,21 @@ class DrowningWatcher:
         """People currently in a sustained drowning streak (for the digest roster)."""
         now = time.time()
         open_people = []
-        for pid, (started, last) in list(self._streaks.items()):
+        for key, (started, last) in list(self._streaks.items()):
             if now - last > self.gap_sec:
                 continue
             if now - started < self.hold_sec:
                 continue
             # Only people the detector actually confirmed in this streak. Wall-clock
             # time alone used to raise a digest that cleared on the next run.
-            if self._fired.get(pid, -1e9) < started:
+            if self._fired.get(key, -1e9) < started:
                 continue
-            info = self._streak_info.get(pid) or {}
+            info = self._streak_info.get(key) or {}
+            if "id" not in info:
+                continue
             zone = info.get("zone")
             open_people.append({
-                "id": int(pid),
+                "id": int(info["id"]),
                 "zone": zone,
                 "zone_label": ZONE_LABEL.get(zone, zone) if zone else None,
                 "conf": info.get("conf"),
@@ -1431,39 +1433,49 @@ class DrowningWatcher:
         labels, boxes = self._apply_drowning_latch(labels, boxes, now)
         self.boxes, self.labels, self.boxes_at = boxes, labels, now
 
-        seen: dict[int, dict] = {}
+        # Streaks follow the drowning model's own box track. The pose tracker's id
+        # for the same swimmer flips (primary model, secondary model, no match),
+        # and keying on it restarted the hold every time, so a clear 11 s
+        # drowning never alerted.
+        seen: dict[str, dict] = {}
         for box in boxes:
+            activity_tid = int(box.get("activity_track_id") or 0)
             owner = self._owner(box["xyxy"], reports)
             if owner is not None:
                 pid, zone = int(owner["id"]), owner["zone"]
             else:
                 x1, y1, x2, y2 = box["xyxy"]
                 # Negative ids: one streak per drowning track, not every miss mapped to #0.
-                activity_tid = int(box.get("activity_track_id") or 0)
                 pid = -activity_tid if activity_tid > 0 else UNTRACKED_PERSON_ID
                 zone = classify_zone((x1 + x2) / 2, y2, zones_px, orange_px)
-            if pid not in seen or box["conf"] > seen[pid]["conf"]:
-                seen[pid] = {"id": pid, "zone": zone, "conf": box["conf"], "behavior": False, "latched": True}
-            seen[pid]["behavior"] = seen[pid]["behavior"] or bool(box.get("behavior"))
-            seen[pid]["latched"] = seen[pid]["latched"] and bool(box.get("latched"))
+            key = f"a{activity_tid}" if activity_tid > 0 else f"p{pid}"
+            if pid < 0:
+                # Keep the last real person id seen for this track.
+                pid = (self._streak_info.get(key) or {}).get("id", pid)
+            if key not in seen or box["conf"] > seen[key]["conf"]:
+                prev = seen.get(key) or {}
+                seen[key] = {"id": pid, "zone": zone, "conf": box["conf"],
+                             "behavior": prev.get("behavior", False), "latched": prev.get("latched", True)}
+            seen[key]["behavior"] = seen[key]["behavior"] or bool(box.get("behavior"))
+            seen[key]["latched"] = seen[key]["latched"] and bool(box.get("latched"))
 
-        for pid in [p for p, (_, last) in self._streaks.items() if now - last > self.gap_sec]:
-            del self._streaks[pid]
-            self._streak_info.pop(pid, None)
+        for key in [k for k, (_, last) in self._streaks.items() if now - last > self.gap_sec]:
+            del self._streaks[key]
+            self._streak_info.pop(key, None)
 
         flagged = []
-        for pid, hit in seen.items():
+        for key, hit in seen.items():
             latched = hit.pop("latched")
-            if latched and pid not in self._streaks:
+            if latched and key not in self._streaks:
                 continue
-            streak = self._streaks.setdefault(pid, [now, now])
+            streak = self._streaks.setdefault(key, [now, now])
             streak[1] = now
-            self._streak_info[pid] = {"zone": hit.get("zone"), "conf": hit.get("conf")}
+            self._streak_info[key] = {"id": hit["id"], "zone": hit.get("zone"), "conf": hit.get("conf")}
             if now - streak[0] < self.hold_sec:
                 continue
-            if now - self._fired.get(pid, -1e9) < self.rearm_sec:
+            if now - self._fired.get(key, -1e9) < self.rearm_sec:
                 continue
-            self._fired[pid] = now
+            self._fired[key] = now
             flagged.append(hit)
         return flagged
 
@@ -2435,6 +2447,9 @@ def capture_loop(cfg: dict):
     tracker_cfg = str(tracker_path) if tracker_path.exists() else "botsort.yaml"
     print(f"[stream] tracker: {tracker_cfg}")
     imgsz = int(pose_cfg.get("imgsz", 640))
+    # Uploaded clips are usually closer than the pool CCTV: a smaller input keeps
+    # pose fast enough for smooth playback on a CPU without losing swimmers.
+    video_imgsz = int(pose_cfg.get("video_imgsz", imgsz))
     max_width = int(pose_cfg.get("max_width", 720))
     infer_max_width = int(pose_cfg.get("infer_max_width", max(max_width, 1280)))
     jpeg_quality = int(pose_cfg.get("jpeg_quality", 50))
@@ -2534,7 +2549,7 @@ def capture_loop(cfg: dict):
         print(f"[stream] WARN {warn}")
 
     print(
-        f"[stream] speed: imgsz={imgsz} max_infer_fps={max_infer_fps:g} stream_fps={stream_fps:g} "
+        f"[stream] speed: imgsz={imgsz} video_imgsz={video_imgsz} max_infer_fps={max_infer_fps:g} stream_fps={stream_fps:g} "
         f"video_stream_fps={video_stream_fps:g} infer_width={infer_max_width} "
         f"display_width={max_width} jpeg={jpeg_quality} video_jpeg={video_jpeg_quality}"
     )
@@ -2718,7 +2733,7 @@ def capture_loop(cfg: dict):
                 reports, scene, supervision_events = annotate_frame(
                     frame, model, zcfg, tracker,
                     conf,
-                    kpt_conf, imgsz,
+                    kpt_conf, video_imgsz if grabber.kind == "video" else imgsz,
                     supervision_cfg=supervision_cfg,
                     crowding_cfg=cfg.get("CROWDING", {}),
                     calibrator=ensure_calibrator(frame, zcfg, supervision_cfg, grabber.kind),
