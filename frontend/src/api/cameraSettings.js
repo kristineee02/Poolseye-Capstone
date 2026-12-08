@@ -1,4 +1,4 @@
-import { API_BASE, STREAM_BASE } from '../config'
+import { API_BASE, STREAM_BASE, streamHeaders } from '../config'
 
 const ADMIN_SESSION_KEY = 'poolseye-admin-session'
 
@@ -39,7 +39,7 @@ export function saveCameraSettings({ ipAddress, rtspPort }) {
 
 export async function fetchStreamHealth() {
   try {
-    const res = await fetch(`${STREAM_BASE}/health`, { cache: 'no-store' })
+    const res = await fetch(`${STREAM_BASE}/health`, { cache: 'no-store', headers: streamHeaders })
     if (!res.ok) return null
     return await res.json()
   } catch {

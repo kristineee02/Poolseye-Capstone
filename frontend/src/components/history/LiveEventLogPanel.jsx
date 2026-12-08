@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import EventRow from './EventRow'
 import SnapshotModal from './SnapshotModal'
 import { Icon } from '../ui/Icon'
-import { STREAM_BASE } from '../../config'
+import { STREAM_BASE, streamHeaders } from '../../config'
 import './LiveEventLogPanel.css'
 
 const EVENTS_URL = `${STREAM_BASE}/events`
@@ -21,7 +21,8 @@ export default function LiveEventLogPanel({ onNewAlert }) {
 
   const poll = useCallback(async () => {
     try {
-      const res = await fetch(EVENTS_URL, { cache: 'no-store', headers: streamHeaders })      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const res = await fetch(EVENTS_URL, { cache: 'no-store', headers: streamHeaders })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
       const next = Array.isArray(data.events) ? data.events : []
       setOnline(Boolean(data.stream_online ?? data.ok))

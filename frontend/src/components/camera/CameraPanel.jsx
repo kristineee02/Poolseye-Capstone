@@ -4,7 +4,7 @@ import CameraFeedIllustration from './CameraFeedIllustration'
 import GeofenceOverlay from '../geofence/GeofenceOverlay'
 import { ZONE_TYPES } from '../../data/geofence'
 import { useGeofence } from '../../context/GeofenceContext'
-import { STREAM_BASE } from '../../config'
+import { STREAM_BASE, streamHeaders } from '../../config'
 import { ACCEPTED_VIDEO_TYPES, returnToLiveFeed, uploadVideo } from '../../api/videoSource'
 import { AlertDialog, StatusModal, useStatusModal } from '../ui/Modal'
 import './CameraPanel.css'
@@ -24,7 +24,8 @@ async function probeStream() {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
   try {
-    const res = await fetch(`${STREAM_BASE}/health`, { cache: 'no-store', signal: controller.signal, headers: streamHeaders })    if (!res.ok) return { kind: 'http', status: res.status }
+    const res = await fetch(`${STREAM_BASE}/health`, { cache: 'no-store', signal: controller.signal, headers: streamHeaders })
+    if (!res.ok) return { kind: 'http', status: res.status }
     const data = await res.json().catch(() => ({}))
     return { kind: data?.has_frame ? 'ok' : 'no-frame', data }
   } catch (err) {

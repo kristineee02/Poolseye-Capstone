@@ -1,4 +1,4 @@
-import { STREAM_BASE } from '../config'
+import { STREAM_BASE, streamHeaders } from '../config'
 
 const ADMIN_SESSION_KEY = 'poolseye-admin-session'
 

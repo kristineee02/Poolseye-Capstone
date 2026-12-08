@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { initialZones } from '../data/geofence'
 import { fetchGeofence, getGeofenceStreamUrl, publishLiveGeofence, saveGeofence } from '../api/geofence'
-import { STREAM_BASE } from '../config'
+import { STREAM_BASE, streamHeaders } from '../config'
 
 const GeofenceContext = createContext(null)
 const CHANNEL_NAME = 'poolseye-geofence'
@@ -143,7 +143,7 @@ export function GeofenceProvider({ children }) {
     let cancelled = false
     const probeSource = async () => {
       try {
-        const response = await fetch(`${STREAM_BASE}/health`, { cache: 'no-store' })
+        const response = await fetch(`${STREAM_BASE}/health`, { cache: 'no-store', headers: streamHeaders })
         if (!response.ok || cancelled) return
         const health = await response.json()
         const nextCameraId = health.source === 'video' ? 'UPLOAD' : 'CAM-01'

@@ -4,7 +4,7 @@ import LiveEventLogPanel from '../components/history/LiveEventLogPanel'
 import RightRail from '../components/layout/RightRail'
 import { useToast, ToastContainer } from '../components/ui/Toast'
 import { StatusModal, useStatusModal } from '../components/ui/Modal'
-import { STREAM_BASE } from '../config'
+import { STREAM_BASE, streamHeaders } from '../config'
 import './LiveMonitoringPage.css'
 import { Icon } from '../components/ui/Icon'
 
@@ -36,7 +36,8 @@ export default function LiveMonitoringPage({ onNavigate }) {
   useEffect(() => {
     // Shown once per browser session; reset when the stream server is reachable again
     const timeout = setTimeout(() => {
-      fetch(`${STREAM_BASE}/health`, { cache: 'no-store', headers: streamHeaders })        .then((res) => {
+      fetch(`${STREAM_BASE}/health`, { cache: 'no-store', headers: streamHeaders })
+        .then((res) => {
           if (res.ok) setOfflineNoticeShown(false)
         })
         .catch(() => {
