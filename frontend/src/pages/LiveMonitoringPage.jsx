@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import CameraPanel from '../components/camera/CameraPanel'
+import DrowningIndicatorsPanel from '../components/camera/DrowningIndicatorsPanel'
 import LiveEventLogPanel from '../components/history/LiveEventLogPanel'
 import RightRail from '../components/layout/RightRail'
 import { useToast, ToastContainer } from '../components/ui/Toast'
@@ -9,6 +10,9 @@ import './LiveMonitoringPage.css'
 import { Icon } from '../components/ui/Icon'
 
 const OFFLINE_NOTICE_KEY = 'poolseye.live.offlineNoticeShown'
+const EVENTS_URL = `${STREAM_BASE}/events`
+const EVENTS_POLL_MS = 1500
+const MAX_LIVE_EVENTS = 40
 
 function offlineNoticeShown() {
   try {
@@ -32,6 +36,44 @@ export default function LiveMonitoringPage({ onNavigate }) {
   const { status, showStatus, closeStatus } = useStatusModal()
   const cameraRef = useRef(null)
   const [cameraBusy, setCameraBusy] = useState(false)
+  const [liveState, setLiveState] = useState({
+    online: false,
+    error: '',
+    events: [],
+    peopleCount: 0,
+    drowningIndicators: [],
+    drowningHoldSec: 5.0,
+  })
+
+  const pollLiveEvents = useCallback(async () => {
+    try {
+      const res = await fetch(EVENTS_URL, { cache: 'no-store', headers: streamHeaders })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json()
+      const nextEvents = Array.isArray(data.events) ? data.events : []
+      const nextIndicators = Array.isArray(data.drowning_indicators) ? data.drowning_indicators : []
+      setLiveState({
+        online: Boolean(data.stream_online ?? data.ok),
+        error: '',
+        events: nextEvents.slice(0, MAX_LIVE_EVENTS),
+        peopleCount: Array.isArray(data.people) ? data.people.length : 0,
+        drowningIndicators: nextIndicators,
+        drowningHoldSec: Number(data.drowning_hold_sec ?? 5.0) || 5.0,
+      })
+    } catch {
+      setLiveState((prev) => ({
+        ...prev,
+        online: false,
+        error: 'Live event feed offline — start scripts/live_server.py',
+      }))
+    }
+  }, [])
+
+  useEffect(() => {
+    pollLiveEvents()
+    const id = setInterval(pollLiveEvents, EVENTS_POLL_MS)
+    return () => clearInterval(id)
+  }, [pollLiveEvents])
 
   useEffect(() => {
     // Shown once per browser session; reset when the stream server is reachable again
@@ -84,7 +126,23 @@ export default function LiveMonitoringPage({ onNavigate }) {
       <div className="live-grid">
         <div className="live-main">
           <CameraPanel ref={cameraRef} onNotify={addToast} onUploadingChange={setCameraBusy} />
-          <LiveEventLogPanel />
+          <DrowningIndicatorsPanel
+            indicators={liveState.drowningIndicators}
+            holdSec={liveState.drowningHoldSec}
+            peopleCount={liveState.peopleCount}
+            online={liveState.online}
+            error={liveState.error}
+            onRefresh={pollLiveEvents}
+          />
+          <LiveEventLogPanel
+            liveData={{
+              online: liveState.online,
+              error: liveState.error,
+              events: liveState.events,
+              peopleCount: liveState.peopleCount,
+              onRefresh: pollLiveEvents,
+            }}
+          />
         </div>
         <RightRail onNavigate={onNavigate} />
       </div>

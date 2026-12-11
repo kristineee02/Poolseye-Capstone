@@ -1,0 +1,340 @@
+.drowning-indicators-panel {
+  transition: border-color var(--dur-fast) var(--ease-ui), box-shadow var(--dur-fast) var(--ease-ui);
+}
+
+.drowning-indicators-panel.is-alert {
+  border-color: color-mix(in srgb, var(--alarm) 48%, var(--border-subtle));
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--alarm) 12%, transparent);
+}
+
+.drowning-indicators-panel.is-monitoring {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border-subtle));
+}
+
+.drowning-indicators-head {
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.drowning-indicators-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.drowning-indicators-title h3 {
+  margin: 0;
+}
+
+.drowning-pipeline-pill {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  font-family: var(--font-mono);
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+
+.drowning-pipeline-pill.on {
+  color: var(--accent-deep);
+  background: var(--accent-tint);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.drowning-pipeline-pill.off {
+  color: var(--text-tertiary);
+  background: var(--bg-inset);
+}
+
+.drowning-flagged-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+}
+
+.drowning-flagged-pill.is-alert {
+  background: var(--alarm-tint);
+  color: var(--alarm);
+}
+
+.drowning-flagged-pill.is-warn {
+  background: var(--warn-tint);
+  color: var(--warn);
+}
+
+.drowning-indicators-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+}
+
+.drowning-indicators-empty {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  background: var(--bg-raised);
+}
+
+.drowning-empty-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--safe-tint);
+  color: var(--safe);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.drowning-empty-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.drowning-empty-copy strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.drowning-empty-copy p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.drowning-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 16px;
+  background: var(--bg-raised);
+}
+
+.drowning-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drowning-card.is-alert {
+  border-color: color-mix(in srgb, var(--alarm) 40%, #ffffff);
+  background: color-mix(in srgb, var(--alarm) 3.5%, #ffffff);
+}
+
+.drowning-card.is-monitoring {
+  border-color: color-mix(in srgb, var(--warn) 38%, #ffffff);
+  background: color-mix(in srgb, var(--warn) 3%, #ffffff);
+}
+
+.drowning-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.drowning-card-id-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.drowning-track-badge {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.drowning-zone-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.drowning-status-pill {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
+.drowning-status-pill.is-alert {
+  background: var(--alarm);
+  color: #ffffff;
+}
+
+.drowning-status-pill.is-monitoring {
+  background: var(--warn-tint);
+  color: var(--warn);
+}
+
+.drowning-metrics {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.drowning-metric {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.drowning-metric-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+
+.drowning-metric-value {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.drowning-metric-sub {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.drowning-persistence-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-inset);
+  overflow: hidden;
+}
+
+.drowning-persistence-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.drowning-persistence-fill.is-alert {
+  background: var(--alarm);
+}
+
+.drowning-persistence-fill.is-monitoring {
+  background: var(--warn);
+}
+
+.drowning-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.drowning-feature-tile {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.drowning-feature-tile.is-triggered {
+  border-color: color-mix(in srgb, var(--alarm) 32%, var(--border-subtle));
+  background: color-mix(in srgb, var(--alarm) 4.5%, #ffffff);
+}
+
+.drowning-feature-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drowning-feature-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.drowning-feature-name svg {
+  width: 13px;
+  height: 13px;
+  color: var(--accent);
+}
+
+.drowning-feature-tile.is-triggered .drowning-feature-name svg {
+  color: var(--alarm);
+}
+
+.drowning-feature-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.drowning-feature-pill.is-triggered {
+  background: var(--alarm-tint);
+  color: var(--alarm);
+}
+
+.drowning-feature-pill.is-normal {
+  background: var(--safe-tint);
+  color: var(--safe);
+}
+
+.drowning-feature-value {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.drowning-feature-detail {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 760px) {
+  .drowning-feature-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .drowning-metric {
+    align-items: flex-start;
+  }
+}

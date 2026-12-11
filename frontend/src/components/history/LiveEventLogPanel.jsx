@@ -13,15 +13,41 @@ const MAX_VISIBLE = 40
 // does not identify one log entry.
 const entryKey = (evt) => `${evt.id}:${evt.ts ?? ''}:${evt.status ?? ''}`
 
-export default function LiveEventLogPanel({ onNewAlert }) {
-  const [events, setEvents] = useState([])
-  const [online, setOnline] = useState(false)
-  const [error, setError] = useState('')
-  const [peopleCount, setPeopleCount] = useState(0)
+export default function LiveEventLogPanel({ onNewAlert, liveData }) {
+  const [internalState, setInternalState] = useState({
+    events: [],
+    online: false,
+    error: '',
+    peopleCount: 0,
+  })
   const [openId, setOpenId] = useState(null)
   const seenIds = useRef(new Set())
   const primed = useRef(false)
   const listRef = useRef(null)
+  const managed = Boolean(liveData)
+
+  const events = managed ? (liveData.events || []) : internalState.events
+  const online = managed ? Boolean(liveData.online) : internalState.online
+  const error = managed ? (liveData.error || '') : internalState.error
+  const peopleCount = managed ? (liveData.peopleCount || 0) : internalState.peopleCount
+
+  const trackSeenAlerts = useCallback((next) => {
+    // Events already in the log when the page opens are history, not new alerts.
+    for (const evt of next) {
+      const key = entryKey(evt)
+      if (seenIds.current.has(key)) continue
+      seenIds.current.add(key)
+      if (primed.current && evt.is_alert && typeof onNewAlert === 'function') {
+        onNewAlert(evt)
+      }
+    }
+    primed.current = true
+    // Cap memory of seen ids
+    if (seenIds.current.size > 200) {
+      const keep = next.map(entryKey)
+      seenIds.current = new Set(keep)
+    }
+  }, [onNewAlert])
 
   const poll = useCallback(async () => {
     try {
@@ -29,38 +55,33 @@ export default function LiveEventLogPanel({ onNewAlert }) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
       const next = Array.isArray(data.events) ? data.events : []
-      setOnline(Boolean(data.stream_online ?? data.ok))
-      setPeopleCount(Array.isArray(data.people) ? data.people.length : 0)
-      setError('')
-
-      // Events already in the log when the page opens are history, not new alerts.
-      for (const evt of next) {
-        const key = entryKey(evt)
-        if (seenIds.current.has(key)) continue
-        seenIds.current.add(key)
-        if (primed.current && evt.is_alert && typeof onNewAlert === 'function') {
-          onNewAlert(evt)
-        }
-      }
-      primed.current = true
-      // Cap memory of seen ids
-      if (seenIds.current.size > 200) {
-        const keep = next.map(entryKey)
-        seenIds.current = new Set(keep)
-      }
-
-      setEvents(next.slice(0, MAX_VISIBLE))
+      trackSeenAlerts(next)
+      setInternalState({
+        events: next.slice(0, MAX_VISIBLE),
+        online: Boolean(data.stream_online ?? data.ok),
+        error: '',
+        peopleCount: Array.isArray(data.people) ? data.people.length : 0,
+      })
     } catch {
-      setOnline(false)
-      setError('Live event feed offline — start scripts/live_server.py')
+      setInternalState((prev) => ({
+        ...prev,
+        online: false,
+        error: 'Live event feed offline — start scripts/live_server.py',
+      }))
     }
-  }, [onNewAlert])
+  }, [trackSeenAlerts])
 
   useEffect(() => {
+    if (managed) {
+      trackSeenAlerts(events)
+      return undefined
+    }
     poll()
     const id = setInterval(poll, POLL_MS)
     return () => clearInterval(id)
-  }, [poll])
+  }, [managed, events, poll, trackSeenAlerts])
+
+  const handleRefresh = managed ? (liveData.onRefresh || (() => {})) : poll
 
   // Looked up on every poll so the clip appears in the viewer once it finishes saving
   const withMedia = events.filter((e) => e.snapshot_uri || e.clip_uri)
@@ -79,7 +100,7 @@ export default function LiveEventLogPanel({ onNewAlert }) {
         <div className="live-event-log-meta">
           <span>{peopleCount} tracked</span>
           <span>{events.length} events</span>
-          <button type="button" className="live-event-refresh" onClick={poll} title="Refresh now">
+          <button type="button" className="live-event-refresh" onClick={handleRefresh} title="Refresh now">
             <Icon.Refresh />
           </button>
         </div>

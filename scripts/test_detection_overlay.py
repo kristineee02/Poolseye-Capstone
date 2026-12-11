@@ -654,6 +654,138 @@ class DetectionOverlayTest(unittest.TestCase):
         self.assertFalse(pose_filter["require_side_agreement"])
         self.assertEqual(pose_filter["min_keypoints"], 3)
 
+    @staticmethod
+    def _pose_keypoints(cx, cy, *, horizontal=False, wrist_dx=0.0, wrist_dy=0.0, head_drop=0.0):
+        kxy = np.zeros((17, 2), dtype=float)
+        kcf = np.full(17, 0.9, dtype=float)
+        if horizontal:
+            # Horizontal torso along X axis (shoulders at cx+20, hips at cx-20)
+            kxy[0] = [cx + 34, cy - 8 + head_drop]
+            kxy[5] = [cx + 20, cy - 6]
+            kxy[6] = [cx + 20, cy + 6]
+            kxy[7] = [cx + 28, cy - 16 + wrist_dy]
+            kxy[8] = [cx + 28, cy + 16 - wrist_dy]
+            kxy[9] = [cx + 38 + wrist_dx, cy - 18 + wrist_dy]
+            kxy[10] = [cx + 38 - wrist_dx, cy + 18 - wrist_dy]
+            kxy[11] = [cx - 20, cy - 6]
+            kxy[12] = [cx - 20, cy + 6]
+            kxy[13] = [cx - 38, cy - 6]
+            kxy[14] = [cx - 38, cy + 6]
+            kxy[15] = [cx - 52, cy - 6]
+            kxy[16] = [cx - 52, cy + 6]
+        else:
+            # Upright torso along Y axis
+            kxy[0] = [cx, cy - 42 + head_drop]
+            kxy[1] = [cx - 3, cy - 44 + head_drop]
+            kxy[2] = [cx + 3, cy - 44 + head_drop]
+            kxy[5] = [cx - 12, cy - 22]
+            kxy[6] = [cx + 12, cy - 22]
+            kxy[7] = [cx - 18, cy - 12 + wrist_dy]
+            kxy[8] = [cx + 18, cy - 12 - wrist_dy]
+            kxy[9] = [cx - 22 + wrist_dx, cy - 24 + wrist_dy]
+            kxy[10] = [cx + 22 - wrist_dx, cy - 24 - wrist_dy]
+            kxy[11] = [cx - 10, cy + 16]
+            kxy[12] = [cx + 10, cy + 16]
+            kxy[13] = [cx - 10, cy + 36]
+            kxy[14] = [cx + 10, cy + 36]
+            kxy[15] = [cx - 10, cy + 54]
+            kxy[16] = [cx + 10, cy + 54]
+        return kxy, kcf
+
+    def test_pose_diagnostics_detects_all_four_drowning_indicators_over_7s(self):
+        diag = live_server.DrowningPoseDiagnostics(hold_sec=5.0, gap_sec=2.0)
+        zcfg = {
+            "yellow": {"enabled": True, "points": [[0, 0], [400, 0], [400, 400], [0, 400]]},
+            "red": {"enabled": True, "points": [[50, 50], [350, 50], [350, 350], [50, 350]]},
+            "orange": {"enabled": True, "points": [[100, 100], [300, 100], [300, 300], [100, 300]]},
+        }
+        items = []
+        # Simulate 15 samples over 7.0 seconds: stationary at (200, 200), upright, erratic arms, bobbing head.
+        for step in range(15):
+            t = 100.0 + step * 0.5
+            sign = 1.0 if step % 2 == 0 else -1.0
+            head_drop = 22.0 if step % 3 == 1 else 0.0
+            kxy, kcf = self._pose_keypoints(
+                200.0, 200.0, horizontal=False,
+                wrist_dx=18.0 * sign, wrist_dy=16.0 * sign, head_drop=head_drop,
+            )
+            report = {
+                "id": 14,
+                "conf": 0.88,
+                "zone": "orange",
+                "xyxy": [170.0, 145.0, 230.0, 255.0],
+                "kxy": kxy,
+                "kcf": kcf,
+            }
+            items = diag.update([report], None, 0.3, zcfg, t)
+
+        self.assertEqual(len(items), 1)
+        entry = items[0]
+        self.assertEqual(entry["tracking_id"], 14)
+        self.assertEqual(entry["status"], "alert")
+        self.assertGreaterEqual(entry["persistence_sec"], 5.0)
+        self.assertGreaterEqual(entry["confidence"], 0.7)
+        ind = entry["indicators"]
+        self.assertEqual(ind["skeletal_orientation"]["status"], "upright")
+        self.assertEqual(ind["movement_pattern"]["status"], "erratic")
+        self.assertEqual(ind["head_position"]["status"], "bobbing")
+        self.assertEqual(ind["spatial_displacement"]["status"], "stationary")
+        self.assertEqual(ind["spatial_displacement"]["target_window_sec"], 7.0)
+        self.assertEqual(ind["spatial_displacement"]["window_sec"], 7.0)
+
+    def test_pose_diagnostics_ignores_normal_swimmer_and_still_deck_person(self):
+        diag = live_server.DrowningPoseDiagnostics(hold_sec=5.0, gap_sec=2.0)
+        zcfg = {
+            "yellow": {"enabled": True, "points": [[0, 0], [500, 0], [500, 400], [0, 400]]},
+            "red": {"enabled": False, "points": []},
+            "orange": {"enabled": False, "points": []},
+        }
+        items = []
+        for step in range(10):
+            t = 200.0 + step * 0.5
+            # Swimmer #1: horizontal and travelling steadily across the pool.
+            sx = 80.0 + step * 28.0
+            skxy, skcf = self._pose_keypoints(sx, 180.0, horizontal=True, wrist_dx=4.0, wrist_dy=4.0)
+            swimmer = {
+                "id": 1, "conf": 0.9, "zone": "yellow",
+                "xyxy": [sx - 55.0, 155.0, sx + 55.0, 205.0], "kxy": skxy, "kcf": skcf,
+            }
+            # Person #2: upright and standing still on deck inside yellow zone (not bobbing/thrashing).
+            dkxy, dkcf = self._pose_keypoints(420.0, 200.0, horizontal=False)
+            deck_person = {
+                "id": 2, "conf": 0.92, "zone": "yellow",
+                "xyxy": [390.0, 145.0, 450.0, 255.0], "kxy": dkxy, "kcf": dkcf,
+            }
+            items = diag.update([swimmer, deck_person], None, 0.3, zcfg, t)
+
+        self.assertEqual(items, [])
+
+    def test_events_endpoint_exposes_drowning_indicators(self):
+        sample = [{
+            "tracking_id": 7,
+            "zone": "orange",
+            "zone_label": "ORANGE",
+            "confidence": 0.84,
+            "persistence_sec": 3.5,
+            "hold_sec": 5.0,
+            "status": "monitoring",
+            "indicators": {},
+        }]
+        with live_server._lock:
+            prev = list(live_server._latest_drowning_indicators)
+            live_server._latest_drowning_indicators[:] = sample
+        try:
+            client = live_server.app.test_client()
+            resp = client.get("/events")
+            payload = resp.get_json()
+        finally:
+            with live_server._lock:
+                live_server._latest_drowning_indicators[:] = prev
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(payload["drowning_indicators"], sample)
+        self.assertIn("drowning_hold_sec", payload)
+
 
 if __name__ == "__main__":
     unittest.main()

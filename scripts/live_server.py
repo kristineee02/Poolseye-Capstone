@@ -78,6 +78,8 @@ _lock = threading.Lock()
 _zcfg_lock = threading.Lock()
 _latest_jpeg: bytes | None = None
 _latest_reports: list = []
+_latest_drowning_indicators: list = []
+_drowning_hold_sec: float = 5.0
 _event_log: deque = deque(maxlen=100)
 _running = True
 _zcfg_by_camera: dict[str, dict] = {}
@@ -924,6 +926,34 @@ class DrowningWatcher:
         with self._cond:
             return self._result
 
+    def diagnostic_snapshot(self, now: float) -> dict:
+        """Thread-safe snapshot of active drowning detections, crop poses, and persistence streaks."""
+        with self._cond:
+            fresh = (now - self.boxes_at) <= max(STALE_RESULT_SEC, self.gap_sec)
+            labels = [dict(b) for b in self.labels] if fresh else []
+            boxes = [dict(b) for b in self.boxes] if fresh else []
+            poses = list(self.poses) if fresh else []
+            streaks = []
+            for key, (started, last) in self._streaks.items():
+                if now - last > self.gap_sec:
+                    continue
+                streaks.append({
+                    "key": key,
+                    "started": started,
+                    "last": last,
+                    "elapsed_sec": max(0.0, now - started),
+                    "fired": self._fired.get(key, -1e9) >= started,
+                    "info": dict(self._streak_info.get(key) or {}),
+                })
+            return {
+                "hold_sec": self.hold_sec,
+                "gap_sec": self.gap_sec,
+                "labels": labels,
+                "boxes": boxes,
+                "poses": poses,
+                "streaks": streaks,
+            }
+
     def _loop(self):
         while True:
             with self._cond:
@@ -1552,6 +1582,480 @@ class DrowningWatcher:
                 })
         self.poses = recovered
         return recovered
+
+
+class DrowningPoseDiagnostics:
+    """Evaluates real-time YOLOv11-Pose drowning indicators per tracked swimmer."""
+
+    DISPLACEMENT_WINDOW_SEC = 7.0
+    MOTION_WINDOW_SEC = 3.0
+    BOB_WINDOW_SEC = 4.5
+    HISTORY_MAX_SEC = 8.5
+    LOST_TRACK_SEC = 10.0
+    UPRIGHT_MAX_TILT_DEG = 38.0
+    STATIONARY_MAX_BODY_LENGTHS = 0.45
+    HEAD_INDICES = (0, 1, 2, 3, 4)
+    LIMB_INDICES = (7, 8, 9, 10, 13, 14, 15, 16)
+
+    def __init__(self, hold_sec: float = 5.0, gap_sec: float = 2.0):
+        self.hold_sec = float(hold_sec)
+        self.gap_sec = float(gap_sec)
+        self._tracks: dict[int | str, dict] = {}
+        self._distress: dict[int | str, list[float]] = {}
+
+    def reset(self):
+        self._tracks.clear()
+        self._distress.clear()
+
+    @staticmethod
+    def _mean_visible(kxy, kcf, indices: tuple[int, ...], kpt_conf: float):
+        if kxy is None:
+            return None
+        pts = []
+        for idx in indices:
+            if idx >= len(kxy):
+                continue
+            x, y = float(kxy[idx][0]), float(kxy[idx][1])
+            conf = float(kcf[idx]) if kcf is not None and idx < len(kcf) else 1.0
+            if x > 1.0 and y > 1.0 and conf >= kpt_conf:
+                pts.append((x, y))
+        if not pts:
+            return None
+        return (
+            sum(p[0] for p in pts) / len(pts),
+            sum(p[1] for p in pts) / len(pts),
+        )
+
+    def _skeletal_orientation(self, xyxy, kxy, kcf, kpt_conf: float) -> dict:
+        x1, y1, x2, y2 = (float(v) for v in xyxy)
+        bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+        shoulders = self._mean_visible(kxy, kcf, (5, 6), kpt_conf)
+        hips = self._mean_visible(kxy, kcf, (11, 12), kpt_conf)
+        tilt_deg = None
+        if shoulders is not None and hips is not None:
+            dx = abs(hips[0] - shoulders[0])
+            dy = abs(hips[1] - shoulders[1])
+            if math.hypot(dx, dy) >= 2.0:
+                tilt_deg = round(math.degrees(math.atan2(dx, max(1e-6, dy))), 1)
+                upright = tilt_deg <= self.UPRIGHT_MAX_TILT_DEG
+            else:
+                upright = (bh / bw) >= 0.9
+        else:
+            upright = (bh / bw) >= 0.9
+
+        detail = (
+            f"Torso tilt {tilt_deg:.0f}° from vertical"
+            if tilt_deg is not None
+            else f"{'Vertical' if upright else 'Horizontal'} posture (aspect {bh / bw:.2f})"
+        )
+        return {
+            "key": "skeletal_orientation",
+            "label": "Skeletal Orientation",
+            "status": "upright" if upright else "horizontal",
+            "value": "Upright / vertical torso tilt" if upright else "Horizontal posture",
+            "detail": detail,
+            "tilt_deg": tilt_deg,
+            "triggered": bool(upright),
+        }
+
+    def _movement_pattern(self, history: list[dict], kpt_conf: float, now: float, drowning_hit: bool) -> dict:
+        window = [h for h in history if now - h["ts"] <= self.MOTION_WINDOW_SEC and h["kxy"] is not None]
+        if len(window) < 2:
+            status = "erratic" if drowning_hit else "minimal"
+            return {
+                "key": "movement_pattern",
+                "label": "Movement Pattern",
+                "status": status,
+                "value": "Erratic, high-frequency limb motion" if status == "erratic" else "Evaluating limb motion",
+                "detail": "Splash/activity distress cue" if status == "erratic" else "Collecting pose motion frames",
+                "reversals_per_sec": 0.0,
+                "intensity": 0.0,
+                "triggered": status == "erratic",
+            }
+
+        prev_vel: dict[int, tuple[float, float]] = {}
+        speeds: list[float] = []
+        reversals = 0
+        limb_pairs = 0
+        for s0, s1 in zip(window, window[1:]):
+            dt = s1["ts"] - s0["ts"]
+            if dt <= 0.02 or dt > 1.5:
+                continue
+            size = max(1.0, s1["size"])
+            min_step_px = max(3.0, 0.04 * size)
+            k0, c0 = s0["kxy"], s0["kcf"]
+            k1, c1 = s1["kxy"], s1["kcf"]
+            for idx in self.LIMB_INDICES:
+                if idx >= len(k0) or idx >= len(k1):
+                    continue
+                conf0 = float(c0[idx]) if c0 is not None else 1.0
+                conf1 = float(c1[idx]) if c1 is not None else 1.0
+                x0, y0 = float(k0[idx][0]), float(k0[idx][1])
+                x1, y1 = float(k1[idx][0]), float(k1[idx][1])
+                if min(x0, y0, x1, y1) <= 1.0 or conf0 < kpt_conf or conf1 < kpt_conf:
+                    continue
+                limb_pairs += 1
+                dx, dy = x1 - x0, y1 - y0
+                step = math.hypot(dx, dy)
+                if step < min_step_px:
+                    speeds.append(0.0)
+                    continue
+                vx, vy = (dx / size) / dt, (dy / size) / dt
+                speeds.append(math.hypot(vx, vy))
+                if idx in prev_vel:
+                    pvx, pvy = prev_vel[idx]
+                    if (vx * pvx < 0 and abs(vx) > 0.25 and abs(pvx) > 0.25) or (
+                        vy * pvy < 0 and abs(vy) > 0.25 and abs(pvy) > 0.25
+                    ):
+                        reversals += 1
+                prev_vel[idx] = (vx, vy)
+
+        span = max(0.25, window[-1]["ts"] - window[0]["ts"])
+        mean_speed = (sum(speeds) / len(speeds)) if speeds else 0.0
+        reversals_per_sec = reversals / span
+        if limb_pairs == 0 and drowning_hit:
+            status = "erratic"
+            detail = "High-churn splash obscuring limb keypoints"
+        elif (reversals_per_sec >= 1.2 and mean_speed >= 0.35) or (reversals >= 3 and mean_speed >= 0.45) or (
+            drowning_hit and mean_speed >= 0.25 and reversals >= 1
+        ):
+            status = "erratic"
+            detail = f"{reversals_per_sec:.1f} reversals/s · intensity {mean_speed:.2f}/s"
+        elif mean_speed >= 0.18:
+            status = "rhythmic"
+            detail = f"Steady stroke cadence · intensity {mean_speed:.2f}/s"
+        else:
+            status = "minimal"
+            detail = f"Low limb motion · intensity {mean_speed:.2f}/s"
+
+        return {
+            "key": "movement_pattern",
+            "label": "Movement Pattern",
+            "status": status,
+            "value": (
+                "Erratic, high-frequency limb motion"
+                if status == "erratic"
+                else "Rhythmic strokes"
+                if status == "rhythmic"
+                else "Minimal limb motion"
+            ),
+            "detail": detail,
+            "reversals_per_sec": round(reversals_per_sec, 2),
+            "intensity": round(mean_speed, 2),
+            "triggered": status == "erratic",
+        }
+
+    def _head_position(self, history: list[dict], now: float) -> dict:
+        window = [h for h in history if now - h["ts"] <= self.BOB_WINDOW_SEC]
+        cur = window[-1]
+        bob_count = 0
+        prev_state = None
+        rels = [h["head_rel"] for h in window if h["head_rel"] is not None]
+        for h in window:
+            state = "low" if h["head_low"] else "high"
+            if prev_state == "low" and state == "high":
+                bob_count += 1
+            prev_state = state
+        if bob_count == 0 and len(rels) >= 3:
+            if max(rels) - min(rels) >= 0.10 and min(rels) <= 0.14:
+                bob_count = 1
+
+        triggered = bool(cur["head_low"] or bob_count >= 1)
+        if bob_count >= 1:
+            detail = f"{bob_count} bob cycle{'s' if bob_count != 1 else ''} in {self.BOB_WINDOW_SEC:g}s"
+        elif cur["head_low"]:
+            detail = (
+                "Head submerged / occluded at waterline"
+                if not cur["head_visible"]
+                else "Head at or below shoulder waterline"
+            )
+        else:
+            detail = "Airway clearly above waterline"
+
+        return {
+            "key": "head_position",
+            "label": "Head Position",
+            "status": "bobbing" if triggered else "above_water",
+            "value": (
+                "Airway/head near or below waterline (bobbing)"
+                if triggered
+                else "Head clearly above waterline"
+            ),
+            "detail": detail,
+            "bob_count": bob_count,
+            "triggered": triggered,
+        }
+
+    def _spatial_displacement(self, history: list[dict], now: float, drowning_hit: bool) -> dict:
+        window = [h for h in history if now - h["ts"] <= self.DISPLACEMENT_WINDOW_SEC]
+        span = max(0.0, window[-1]["ts"] - window[0]["ts"])
+        if len(window) < 2:
+            return {
+                "key": "spatial_displacement",
+                "label": "Spatial Displacement",
+                "status": "stationary" if drowning_hit else "evaluating",
+                "value": (
+                    "Stationary / lack of forward movement (7s)"
+                    if drowning_hit
+                    else "Measuring 7-second displacement"
+                ),
+                "detail": f"0.00 body lengths over {span:.1f}s / {self.DISPLACEMENT_WINDOW_SEC:g}s",
+                "net_body_lengths": 0.0,
+                "window_sec": round(span, 1),
+                "target_window_sec": self.DISPLACEMENT_WINDOW_SEC,
+                "triggered": bool(drowning_hit),
+            }
+
+        head_slice = window[: min(2, len(window))]
+        tail_slice = window[-min(2, len(window)) :]
+        sx = sum(h["cx"] for h in head_slice) / len(head_slice)
+        sy = sum(h["cy"] for h in head_slice) / len(head_slice)
+        ex = sum(h["cx"] for h in tail_slice) / len(tail_slice)
+        ey = sum(h["cy"] for h in tail_slice) / len(tail_slice)
+        median_size = sorted(h["size"] for h in window)[len(window) // 2]
+        net_bl = math.hypot(ex - sx, ey - sy) / max(1.0, median_size)
+        stationary = net_bl <= self.STATIONARY_MAX_BODY_LENGTHS and (span >= 1.5 or drowning_hit)
+        return {
+            "key": "spatial_displacement",
+            "label": "Spatial Displacement",
+            "status": "stationary" if stationary else "travelling",
+            "value": (
+                "Stationary / lack of forward movement (7s)"
+                if stationary
+                else "Active forward movement"
+            ),
+            "detail": f"{net_bl:.2f} body lengths over {min(self.DISPLACEMENT_WINDOW_SEC, span):.1f}s / {self.DISPLACEMENT_WINDOW_SEC:g}s",
+            "net_body_lengths": round(net_bl, 2),
+            "window_sec": round(min(self.DISPLACEMENT_WINDOW_SEC, span), 1),
+            "target_window_sec": self.DISPLACEMENT_WINDOW_SEC,
+            "triggered": bool(stationary),
+        }
+
+    def _record_sample(self, track_key: int | str, xyxy, kxy, kcf, kpt_conf: float, now: float) -> list[dict]:
+        x1, y1, x2, y2 = (float(v) for v in xyxy)
+        bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+        size = max(bw, bh)
+        head = self._mean_visible(kxy, kcf, self.HEAD_INDICES, kpt_conf)
+        shoulders = self._mean_visible(kxy, kcf, (5, 6), kpt_conf)
+        hips = self._mean_visible(kxy, kcf, (11, 12), kpt_conf)
+        torso_visible = shoulders is not None or hips is not None
+        head_rel = None
+        if head is not None and shoulders is not None:
+            head_rel = (shoulders[1] - head[1]) / bh
+        elif head is not None:
+            head_rel = ((y1 + 0.35 * bh) - head[1]) / bh
+        head_low = (head is None and torso_visible) or (head_rel is not None and head_rel <= 0.10)
+
+        entry = self._tracks.setdefault(track_key, {"history": deque(maxlen=160), "last_seen": now})
+        entry["last_seen"] = now
+        entry["history"].append({
+            "ts": now,
+            "cx": (x1 + x2) / 2.0,
+            "cy": (y1 + y2) / 2.0,
+            "bw": bw,
+            "bh": bh,
+            "size": size,
+            "kxy": None if kxy is None else np.asarray(kxy, dtype=float).copy(),
+            "kcf": None if kcf is None else np.asarray(kcf, dtype=float).copy(),
+            "head_visible": head is not None,
+            "head_rel": head_rel,
+            "head_low": head_low,
+        })
+        while entry["history"] and now - entry["history"][0]["ts"] > self.HISTORY_MAX_SEC:
+            entry["history"].popleft()
+        return list(entry["history"])
+
+    @staticmethod
+    def _match_drowning_box(xyxy, labels: list[dict], boxes: list[dict]) -> dict | None:
+        best, best_score = None, 0.25
+        for candidate in boxes + labels:
+            if str(candidate.get("name", "")).lower() != "drowning" and not candidate.get("alert"):
+                continue
+            cbox = candidate.get("xyxy")
+            if cbox is None:
+                continue
+            overlap = _box_overlap_of_smaller(xyxy, cbox)
+            iou = _box_iou(xyxy, cbox)
+            score = overlap + iou * 0.25
+            if score >= best_score:
+                best, best_score = candidate, score
+        return best
+
+    def update(
+        self,
+        reports: list[dict],
+        watcher: DrowningWatcher | None,
+        kpt_conf: float,
+        zcfg: dict | None,
+        now: float,
+        stable_id_fn=None,
+    ) -> list[dict]:
+        """Evaluate all 4 YOLOv11-Pose drowning indicators and return flagged individuals."""
+        snap = watcher.diagnostic_snapshot(now) if watcher is not None else {
+            "hold_sec": self.hold_sec,
+            "gap_sec": self.gap_sec,
+            "labels": [],
+            "boxes": [],
+            "poses": [],
+            "streaks": [],
+        }
+        hold_sec = float(snap["hold_sec"])
+        gap_sec = max(self.gap_sec, float(snap["gap_sec"]))
+        streaks_by_pid = {}
+        streaks_by_atid = {}
+        for st in snap["streaks"]:
+            info = st.get("info") or {}
+            if "id" in info:
+                pid = int(stable_id_fn(info["id"])) if stable_id_fn else int(info["id"])
+                streaks_by_pid[pid] = st
+            key = str(st.get("key") or "")
+            if key.startswith("a") and key[1:].isdigit():
+                streaks_by_atid[int(key[1:])] = st
+
+        zones_enabled = bool(zcfg) and any(
+            bool((zcfg.get(k) or {}).get("enabled")) and len((zcfg.get(k) or {}).get("points") or []) >= 3
+            for k in ("yellow", "red", "orange")
+        )
+
+        # Prune stale pose history and distress timers.
+        for key in [k for k, v in self._tracks.items() if now - v["last_seen"] > self.LOST_TRACK_SEC]:
+            del self._tracks[key]
+        for key in [k for k, (_, last) in self._distress.items() if now - last > gap_sec]:
+            del self._distress[key]
+
+        flagged: list[dict] = []
+        claimed_atids: set[int] = set()
+        claimed_pids: set[int] = set()
+
+        for r in reports:
+            xyxy = r.get("xyxy")
+            if xyxy is None:
+                continue
+            raw_id = int(r["id"])
+            pid = int(stable_id_fn(raw_id)) if stable_id_fn else raw_id
+            matched_box = self._match_drowning_box(xyxy, snap["labels"], snap["boxes"])
+            atid = int(matched_box.get("activity_track_id") or 0) if matched_box else 0
+            streak = streaks_by_atid.get(atid) or streaks_by_pid.get(pid)
+            drowning_hit = matched_box is not None or streak is not None
+
+            history = self._record_sample(pid, xyxy, r.get("kxy"), r.get("kcf"), kpt_conf, now)
+            orient = self._skeletal_orientation(xyxy, r.get("kxy"), r.get("kcf"), kpt_conf)
+            motion = self._movement_pattern(history, kpt_conf, now, drowning_hit)
+            head = self._head_position(history, now)
+            disp = self._spatial_displacement(history, now, drowning_hit)
+
+            indicators = {
+                "skeletal_orientation": orient,
+                "movement_pattern": motion,
+                "head_position": head,
+                "spatial_displacement": disp,
+            }
+            triggered_count = sum(1 for feat in indicators.values() if feat["triggered"])
+            zone = r.get("zone") or "clear"
+            in_water_zone = zone in ("red", "orange") or (not zones_enabled and zone == "clear")
+            dynamic_distress = motion["triggered"] or head["triggered"]
+            pose_distress = (
+                orient["triggered"]
+                and disp["triggered"]
+                and dynamic_distress
+                and (in_water_zone or zone == "yellow")
+            )
+            if not drowning_hit and not pose_distress:
+                continue
+
+            if atid > 0:
+                claimed_atids.add(atid)
+            claimed_pids.add(pid)
+
+            timer_key = pid
+            timer = self._distress.setdefault(timer_key, [now, now])
+            timer[1] = now
+            persistence = max(0.0, now - timer[0])
+            if streak is not None:
+                persistence = max(persistence, float(streak.get("elapsed_sec") or 0.0))
+
+            model_conf = None
+            if matched_box and matched_box.get("conf") is not None:
+                model_conf = float(matched_box["conf"])
+            elif streak and (streak.get("info") or {}).get("conf") is not None:
+                model_conf = float(streak["info"]["conf"])
+            pose_conf = float(r["conf"]) if r.get("conf") is not None else 0.55
+            kinematic_conf = round(min(0.95, max(0.35, pose_conf * (0.55 + 0.1125 * triggered_count))), 2)
+            confidence = round(max(model_conf or 0.0, kinematic_conf), 2) if model_conf is not None else kinematic_conf
+            is_alert = bool(
+                (streak and streak.get("fired"))
+                or (persistence >= hold_sec and (pose_distress or (matched_box and matched_box.get("alert"))))
+            )
+
+            flagged.append({
+                "tracking_id": pid,
+                "zone": zone,
+                "zone_label": ZONE_LABEL.get(zone, zone),
+                "confidence": confidence,
+                "confidence_source": "drowning_model" if model_conf is not None else "pose_kinematics",
+                "persistence_sec": round(persistence, 1),
+                "hold_sec": round(hold_sec, 1),
+                "status": "alert" if is_alert else "monitoring",
+                "triggered_count": triggered_count,
+                "indicators": indicators,
+            })
+
+        # Also surface any drowning detection/streak without a primary pose report (e.g., crop pose or occlusion).
+        for candidate in snap["boxes"] + snap["labels"]:
+            if str(candidate.get("name", "")).lower() != "drowning" and not candidate.get("alert"):
+                continue
+            atid = int(candidate.get("activity_track_id") or 0)
+            streak = streaks_by_atid.get(atid)
+            info = (streak or {}).get("info") or {}
+            pid = int(stable_id_fn(info["id"])) if ("id" in info and stable_id_fn) else int(info.get("id") or -atid or 0)
+            if (atid > 0 and atid in claimed_atids) or (pid > 0 and pid in claimed_pids):
+                continue
+            if atid > 0:
+                claimed_atids.add(atid)
+            if pid > 0:
+                claimed_pids.add(pid)
+
+            xyxy = candidate.get("xyxy") or [0.0, 0.0, 40.0, 40.0]
+            crop_pose = next(
+                (
+                    p for p in snap["poses"]
+                    if p.get("xyxy") is not None and _box_overlap_of_smaller(xyxy, p["xyxy"]) >= 0.25
+                ),
+                None,
+            )
+            kxy = crop_pose["kxy"] if crop_pose else None
+            kcf = crop_pose["kcf"] if crop_pose else None
+            track_key = f"a{atid}" if atid > 0 else f"p{pid}"
+            history = self._record_sample(track_key, xyxy, kxy, kcf, kpt_conf, now)
+            orient = self._skeletal_orientation(xyxy, kxy, kcf, kpt_conf)
+            motion = self._movement_pattern(history, kpt_conf, now, True)
+            head = self._head_position(history, now)
+            disp = self._spatial_displacement(history, now, True)
+            indicators = {
+                "skeletal_orientation": orient,
+                "movement_pattern": motion,
+                "head_position": head,
+                "spatial_displacement": disp,
+            }
+            timer = self._distress.setdefault(track_key, [now, now])
+            timer[1] = now
+            persistence = max(now - timer[0], float((streak or {}).get("elapsed_sec") or 0.0))
+            zone = info.get("zone") or "pool"
+            flagged.append({
+                "tracking_id": pid if pid > 0 else abs(atid),
+                "zone": zone,
+                "zone_label": ZONE_LABEL.get(zone, str(zone).upper()),
+                "confidence": round(float(candidate.get("conf") or info.get("conf") or 0.5), 2),
+                "confidence_source": "drowning_model",
+                "persistence_sec": round(persistence, 1),
+                "hold_sec": round(hold_sec, 1),
+                "status": "alert" if (streak and streak.get("fired")) or persistence >= hold_sec else "monitoring",
+                "triggered_count": sum(1 for feat in indicators.values() if feat["triggered"]),
+                "indicators": indicators,
+            })
+
+        flagged.sort(key=lambda item: (item["status"] != "alert", -item["persistence_sec"], -item["confidence"]))
+        return flagged
 
 
 ACTIVITY_COLORS = {
@@ -2537,6 +3041,12 @@ def capture_loop(cfg: dict):
         else:
             print(f"[stream] WARN drowning model {drown_path} not found — drowning alerts are off")
     sup_cfg_init = cfg.get("SUPERVISION", {})
+    diagnostics = DrowningPoseDiagnostics(
+        hold_sec=float(drown_cfg.get("hold_sec", 5.0)),
+        gap_sec=float(drown_cfg.get("gap_sec", 2.0)),
+    )
+    global _drowning_hold_sec
+    _drowning_hold_sec = float(drown_cfg.get("hold_sec", 5.0))
     tracker = PersonTracker(
         cooldown_sec=float(track_cfg.get("alert_cooldown_sec", 3.0)),
         lost_sec=float(track_cfg.get("lost_track_sec", 2.0)),
@@ -2588,6 +3098,9 @@ def capture_loop(cfg: dict):
             for yolo_tracker in getattr(getattr(tracked_model, "predictor", None), "trackers", None) or []:
                 yolo_tracker.reset()
         reset_people()
+        diagnostics.reset()
+        with _lock:
+            _latest_drowning_indicators.clear()
         if drowning:
             drowning.reset()
 
@@ -2775,12 +3288,16 @@ def capture_loop(cfg: dict):
                     if roster_changed and not drowning_events:
                         drowning_events = [{"id": -1, "zone": None, "conf": 0, "_sync_only": True}]
                 scene.update(seq=seq, ts=ts, ready_at=time.time(), epoch=loops, video=grabber.kind == "video")
+                diag_items = diagnostics.update(
+                    reports, drowning, kpt_conf, zcfg, time.time(), stable_id_fn=stable_person_id,
+                )
                 with scene_lock:
                     results.append(scene)
                     if drowning:
                         attach_activity(results, drowning.latest_result(), loops)
                 with _lock:
                     _latest_reports = [{**r, "event": None, "is_alert": False} for r in reports]
+                    _latest_drowning_indicators[:] = diag_items
                     _crowded_active = bool(scene.get("crowded"))
                 # Uploaded videos keep looping for dashboard playback, but
                 # incidents and notifications are emitted only on the first pass.
@@ -3130,11 +3647,14 @@ def events():
     with _lock:
         log = list(_event_log)
         reports = list(_latest_reports)
+        indicators = list(_latest_drowning_indicators)
         has_frame = _latest_jpeg is not None
     return jsonify({
         "ok": True,
         "stream_online": has_frame,
         "crowded": _crowded_active,
+        "drowning_hold_sec": _drowning_hold_sec,
+        "drowning_indicators": indicators,
         "events": log,
         "people": [
             {
