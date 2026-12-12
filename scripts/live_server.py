@@ -3325,9 +3325,19 @@ def capture_loop(cfg: dict):
                     merged_items = list(diag_items)
                     for pid, item in _persisted_drowning.items():
                         if pid not in current_pids:
+                            # If the indicator reached alert threshold before distress
+                            # ended, keep it as a persistent drowning alert rather than
+                            # marking it cleared.
+                            persisted = float(item.get("persistence_sec") or 0.0)
+                            hold = float(item.get("hold_sec") or 5.0)
+                            was_alert = item.get("status") == "alert" or persisted >= hold
                             cleared_item = dict(item)
-                            cleared_item["cleared"] = True
-                            cleared_item["status"] = "cleared"
+                            if was_alert:
+                                cleared_item["status"] = "alert"
+                                cleared_item["persisted_alert"] = True
+                            else:
+                                cleared_item["cleared"] = True
+                                cleared_item["status"] = "cleared"
                             merged_items.append(cleared_item)
                     _latest_drowning_indicators[:] = merged_items
                     _crowded_active = bool(scene.get("crowded"))

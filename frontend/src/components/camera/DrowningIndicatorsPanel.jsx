@@ -54,8 +54,16 @@ export default function DrowningIndicatorsPanel({
   onRefresh,
 }) {
   const activeCount = indicators.length
-  const hasAlert = indicators.some((item) => item.status === 'alert')
-  const clearedCount = indicators.filter((item) => item.cleared).length
+  const hasAlert = indicators.some(
+    (item) =>
+      item.status === 'alert' ||
+      Boolean(item.persisted_alert) ||
+      Math.max(0, Number(item.persistence_sec) || 0) >= Math.max(0.5, Number(item.hold_sec ?? holdSec) || 5.0)
+  )
+  const clearedCount = indicators.filter(
+    (item) =>
+      item.cleared && !Boolean(item.persisted_alert) && Math.max(0, Number(item.persistence_sec) || 0) < Math.max(0.5, Number(item.hold_sec ?? holdSec) || 5.0)
+  ).length
 
   return (
     <section
