@@ -11,6 +11,15 @@
   border-color: color-mix(in srgb, var(--warn) 45%, var(--border-subtle));
 }
 
+.drowning-indicators-panel.is-cleared {
+  border-color: color-mix(in srgb, var(--text-tertiary) 30%, var(--border-subtle));
+}
+
+.drowning-flagged-pill.is-cleared {
+  background: var(--bg-inset);
+  color: var(--text-tertiary);
+}
+
 .drowning-indicators-head {
   gap: 12px;
   flex-wrap: wrap;
@@ -141,6 +150,12 @@
   background: color-mix(in srgb, var(--warn) 3%, #ffffff);
 }
 
+.drowning-card.is-cleared {
+  border-color: color-mix(in srgb, var(--text-tertiary) 25%, #ffffff);
+  background: color-mix(in srgb, var(--text-tertiary) 2%, #ffffff);
+  opacity: 0.85;
+}
+
 .drowning-card-top {
   display: flex;
   align-items: center;
@@ -197,6 +212,11 @@
   color: var(--warn);
 }
 
+.drowning-status-pill.is-cleared {
+  background: var(--bg-inset);
+  color: var(--text-tertiary);
+}
+
 .drowning-metrics {
   display: flex;
   align-items: center;
@@ -250,6 +270,10 @@
 
 .drowning-persistence-fill.is-monitoring {
   background: var(--warn);
+}
+
+.drowning-persistence-fill.is-cleared {
+  background: var(--text-tertiary);
 }
 
 .drowning-feature-grid {
@@ -315,6 +339,16 @@
 .drowning-feature-pill.is-normal {
   background: var(--safe-tint);
   color: var(--safe);
+}
+
+.drowning-feature-tile.is-cleared {
+  border-color: var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.drowning-feature-pill.is-cleared {
+  background: var(--bg-inset);
+  color: var(--text-tertiary);
 }
 
 .drowning-feature-value {

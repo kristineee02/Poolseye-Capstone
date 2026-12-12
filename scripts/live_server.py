@@ -79,6 +79,7 @@ _zcfg_lock = threading.Lock()
 _latest_jpeg: bytes | None = None
 _latest_reports: list = []
 _latest_drowning_indicators: list = []
+_persisted_drowning: dict[int, dict] = {}  # pid -> last indicator before clearing, keeps indicators visible after distress ends
 _drowning_hold_sec: float = 5.0
 _event_log: deque = deque(maxlen=100)
 _running = True
@@ -2805,6 +2806,7 @@ def set_video(path: Path, name: str):
     # while the capture loop is changing sources.
     with _lock:
         _latest_jpeg = None
+        _persisted_drowning.clear()
     with _lock:
         for key in [k for k in _event_last_seen if k[1]]:
             del _event_last_seen[key]
@@ -2819,6 +2821,8 @@ def clear_video():
     with _video_lock:
         previous = _video_override["path"] if _video_override else None
         _video_override = None
+    with _lock:
+        _persisted_drowning.clear()
     _camera_changed.set()
     if previous:
         threading.Timer(3.0, _remove_upload, args=(previous,)).start()
@@ -3099,6 +3103,7 @@ def capture_loop(cfg: dict):
                 yolo_tracker.reset()
         reset_people()
         diagnostics.reset()
+        _persisted_drowning.clear()
         with _lock:
             _latest_drowning_indicators.clear()
         if drowning:
@@ -3297,7 +3302,27 @@ def capture_loop(cfg: dict):
                         attach_activity(results, drowning.latest_result(), loops)
                 with _lock:
                     _latest_reports = [{**r, "event": None, "is_alert": False} for r in reports]
-                    _latest_drowning_indicators[:] = diag_items
+                    # Keep drowning indicators visible after distress ends.
+                    # Merge currently-flagged indicators with previously-seen ones
+                    # so the Live Monitoring panel continues to show them.
+                    current_pids = set()
+                    for item in diag_items:
+                        pid = item.get("tracking_id")
+                        if pid is not None:
+                            current_pids.add(pid)
+                            entry = dict(item)
+                            entry.pop("cleared", None)
+                            entry.pop("status", None)
+                            entry["status"] = "alert" if item.get("status") == "alert" else "monitoring"
+                            _persisted_drowning[pid] = entry
+                    merged_items = list(diag_items)
+                    for pid, item in _persisted_drowning.items():
+                        if pid not in current_pids:
+                            cleared_item = dict(item)
+                            cleared_item["cleared"] = True
+                            cleared_item["status"] = "cleared"
+                            merged_items.append(cleared_item)
+                    _latest_drowning_indicators[:] = merged_items
                     _crowded_active = bool(scene.get("crowded"))
                 # Uploaded videos keep looping for dashboard playback, but
                 # incidents and notifications are emitted only on the first pass.

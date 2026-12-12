@@ -55,10 +55,11 @@ export default function DrowningIndicatorsPanel({
 }) {
   const activeCount = indicators.length
   const hasAlert = indicators.some((item) => item.status === 'alert')
+  const clearedCount = indicators.filter((item) => item.cleared).length
 
   return (
     <section
-      className={`panel drowning-indicators-panel${hasAlert ? ' is-alert' : activeCount > 0 ? ' is-monitoring' : ''}`}
+      className={`panel drowning-indicators-panel${hasAlert ? ' is-alert' : clearedCount > 0 ? ' is-cleared' : activeCount > 0 ? ' is-monitoring' : ''}`}
       aria-label="Drowning Indicators"
     >
       <div className="panel-head drowning-indicators-head">
@@ -68,8 +69,9 @@ export default function DrowningIndicatorsPanel({
             {online ? '● YOLOv11-POSE' : '○ OFFLINE'}
           </span>
           {activeCount > 0 ? (
-            <span className={`drowning-flagged-pill ${hasAlert ? 'is-alert' : 'is-warn'}`}>
-              {activeCount} {activeCount === 1 ? 'swimmer flagged' : 'swimmers flagged'}
+            <span className={`drowning-flagged-pill ${hasAlert ? 'is-alert' : clearedCount > 0 ? 'is-cleared' : 'is-warn'}`}>
+              {activeCount} {activeCount === 1 ? 'swimmer' : 'swimmers'}
+              {hasAlert ? ' flagged' : clearedCount > 0 ? ' (cleared)' : ' flagged'}
             </span>
           ) : null}
         </div>
@@ -113,13 +115,14 @@ export default function DrowningIndicatorsPanel({
             const targetHold = Math.max(0.5, Number(item.hold_sec ?? holdSec) || 5.0)
             const persisted = Math.max(0, Number(item.persistence_sec) || 0)
             const progressPct = Math.min(100, Math.round((persisted / targetHold) * 100))
+            const isCleared = Boolean(item.cleared)
             const isAlert = item.status === 'alert' || persisted >= targetHold
             const features = item.indicators || {}
 
             return (
               <article
                 key={item.tracking_id}
-                className={`drowning-card ${isAlert ? 'is-alert' : 'is-monitoring'}`}
+                className={`drowning-card ${isCleared ? 'is-cleared' : isAlert ? 'is-alert' : 'is-monitoring'}`}
               >
                 <div className="drowning-card-top">
                   <div className="drowning-card-id-group">
@@ -129,8 +132,8 @@ export default function DrowningIndicatorsPanel({
                     {item.zone_label ? (
                       <span className="drowning-zone-pill">{item.zone_label}</span>
                     ) : null}
-                    <span className={`drowning-status-pill ${isAlert ? 'is-alert' : 'is-monitoring'}`}>
-                      {isAlert ? 'Drowning Alert' : 'Potential Distress'}
+                    <span className={`drowning-status-pill ${isCleared ? 'is-cleared' : isAlert ? 'is-alert' : 'is-monitoring'}`}>
+                      {isCleared ? 'Cleared' : isAlert ? 'Drowning Alert' : 'Potential Distress'}
                     </span>
                   </div>
 
@@ -158,7 +161,7 @@ export default function DrowningIndicatorsPanel({
                   aria-valuenow={Math.min(targetHold, persisted)}
                 >
                   <div
-                    className={`drowning-persistence-fill ${isAlert ? 'is-alert' : 'is-monitoring'}`}
+                    className={`drowning-persistence-fill ${isCleared ? 'is-cleared' : isAlert ? 'is-alert' : 'is-monitoring'}`}
                     style={{ width: `${progressPct}%` }}
                   />
                 </div>
@@ -180,21 +183,21 @@ export default function DrowningIndicatorsPanel({
                     return (
                       <div
                         key={key}
-                        className={`drowning-feature-tile ${triggered ? 'is-triggered' : 'is-normal'}`}
+                        className={`drowning-feature-tile ${triggered ? 'is-triggered' : isCleared ? 'is-cleared' : 'is-normal'}`}
                       >
                         <div className="drowning-feature-head">
                           <span className="drowning-feature-name">
                             <FeatureIcon />
                             {feature.label || meta.label}
                           </span>
-                          <span className={`drowning-feature-pill ${triggered ? 'is-triggered' : 'is-normal'}`}>
+                          <span className={`drowning-feature-pill ${triggered ? 'is-triggered' : isCleared ? 'is-cleared' : 'is-normal'}`}>
                             {statusTag}
                           </span>
                         </div>
                         <div className="drowning-feature-value">
-                          {feature.value || 'Evaluating posture & kinematics…'}
+                          {isCleared ? 'No longer detected' : feature.value || 'Evaluating posture & kinematics…'}
                         </div>
-                        {feature.detail ? (
+                        {feature.detail && !isCleared ? (
                           <div className="drowning-feature-detail">{feature.detail}</div>
                         ) : null}
                       </div>
