@@ -3242,8 +3242,15 @@ def capture_loop(cfg: dict):
                 continue
             if grabber.loops != loops:
                 loops = grabber.loops
-                reset_tracking()
-                print("[stream] uploaded video restarted — boxes only, alerts were logged on the first play")
+                if grabber.kind == "video":
+                    # Uploaded video is looping: keep tracking state so the same
+                    # person is not re-detected as a new drowning event on the
+                    # repeat. Incident emission is already suppressed by
+                    # should_emit_events() for loops > 0.
+                    print("[stream] uploaded video looped — keeping tracking state, suppressing new incidents")
+                else:
+                    reset_tracking()
+                    print("[stream] camera changed — resetting tracking")
             started = time.time()
             try:
                 zcfg = current_zcfg(fallback_zcfg, grabber.kind)
