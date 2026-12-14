@@ -3588,7 +3588,10 @@ def mjpeg_generator():
 def add_cors(resp):
     resp.headers["Access-Control-Allow-Origin"] = "*"
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, ngrok-skip-browser-warning"
+    resp.headers["Access-Control-Allow-Headers"] = (
+        "Content-Type, Authorization, ngrok-skip-browser-warning, "
+        "X-Upload-Id, X-Chunk-Index, X-Chunk-Total, X-Total-Size, X-Filename"
+    )
     return resp
 
 
