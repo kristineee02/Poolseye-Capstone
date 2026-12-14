@@ -1,4 +1,3 @@
-const express = require('express')
 const { get, all, run, transaction } = require('./db')
 const { dispatchEvent, scheduleDetectionDispatch, resendUrgent } = require('./dispatch')
 const { externalOutputsAllowed } = require('./demoSafety')
@@ -786,14 +785,21 @@ function registerEventRoutes(app, db, adminRequired) {
   // The live detector uploads the alert snapshot (JPEG) and the clip leading up to it (WebM)
   app.post(
     '/api/events/:id/media',
-    express.raw({ type: Object.keys(MEDIA_TYPES), limit: '25mb' }),
     async (req, res) => {
       try {
         if (!ingestAuthorized(req)) return res.status(401).json({ error: 'Unauthorized' })
         const media = MEDIA_TYPES[String(req.headers['content-type'] || '').split(';')[0].trim()]
-        if (!media || !Buffer.isBuffer(req.body) || !req.body.length) {
+        if (!media) {
           return res.status(400).json({ error: 'Send a JPEG snapshot or a WebM clip.' })
         }
+        // Enforce the size cap without buffering the whole body: only stream when
+        // the advertised content-length is within the limit.
+        const MAX_MEDIA_BYTES = 25 * 1024 * 1024
+        const contentLength = Number(req.headers['content-length'] || '0')
+        if (contentLength > MAX_MEDIA_BYTES) {
+          return res.status(413).json({ error: 'Media is larger than 25 MB.' })
+        }
+
         let rows = await all(db, 'SELECT id, snapshot_uri, clip_uri FROM events WHERE id = ?', [req.params.id])
         if (!rows.length) {
           // A multi-person drowning digest becomes person-specific incidents;
@@ -802,7 +808,7 @@ function registerEventRoutes(app, db, adminRequired) {
         }
         if (!rows.length) return res.status(404).json({ error: 'Event not found' })
 
-        const uri = await saveMedia(req.body, media)
+        const uri = await saveMedia(req, media)
         const ids = rows.map((row) => row.id)
         await run(db, `UPDATE events SET ${media.column} = ? WHERE id IN (${ids.map(() => '?').join(', ')})`, [uri, ...ids])
 

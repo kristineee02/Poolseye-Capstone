@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -3601,6 +3603,88 @@ def upload_video():
     if not allowed:
         return jsonify({"ok": False, "error": reason}), 401
 
+    upload_id = request.headers.get("X-Upload-Id", "").strip()
+    chunk_index = request.headers.get("X-Chunk-Index")
+    chunk_total = request.headers.get("X-Chunk-Total")
+    total_size = request.headers.get("X-Total-Size")
+    file_name = request.headers.get("X-Filename", "upload")
+
+    # ---- Chunked upload: resumable, low-memory, tolerant of flaky tunnels ----
+    if upload_id:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", upload_id):
+            return jsonify({"ok": False, "error": "Invalid upload id."}), 400
+        ext = Path(file_name).suffix.lower()
+        if ext not in VIDEO_EXTS_ALLOWED:
+            allowed_list = ", ".join(sorted(e.lstrip(".") for e in VIDEO_EXTS_ALLOWED))
+            return jsonify({"ok": False, "error": f"Unsupported video type. Use: {allowed_list}."}), 400
+        if chunk_index is None or chunk_total is None:
+            return jsonify({"ok": False, "error": "Chunked upload requires X-Chunk-Index and X-Chunk-Total."}), 400
+        try:
+            chunk_index = int(chunk_index)
+            chunk_total = int(chunk_total)
+        except ValueError:
+            return jsonify({"ok": False, "error": "Invalid chunk indices."}), 400
+        if not (0 <= chunk_index < chunk_total):
+            return jsonify({"ok": False, "error": "Chunk index out of range."}), 400
+
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        parts_dir = UPLOAD_DIR / ".parts" / upload_id
+        parts_dir.mkdir(parents=True, exist_ok=True)
+        part_path = parts_dir / f"chunk_{chunk_index:06d}"
+        # Stream this chunk straight to disk; never hold the whole file in RAM.
+        with part_path.open("wb") as out:
+            while True:
+                data = request.stream.read(1024 * 1024)
+                if not data:
+                    break
+                out.write(data)
+
+        # Last chunk: reassemble parts in order, validate, switch the feed.
+        if chunk_index == chunk_total - 1:
+            dest = UPLOAD_DIR / f"{uuid.uuid4().hex}{ext}"
+            try:
+                with dest.open("wb") as out:
+                    for i in range(chunk_total):
+                        part = parts_dir / f"chunk_{i:06d}"
+                        if not part.exists():
+                            return jsonify({"ok": False, "error": f"Missing chunk {i + 1} of {chunk_total}."}), 400
+                        with part.open("rb") as src:
+                            while True:
+                                data = src.read(1024 * 1024)
+                                if not data:
+                                    break
+                                out.write(data)
+                # Integrity: the reassembled file must match the advertised size.
+                if total_size is not None:
+                    try:
+                        if dest.stat().st_size != int(total_size):
+                            raise ValueError("size mismatch")
+                    except (ValueError, TypeError):
+                        _remove_upload(dest)
+                        return jsonify({"ok": False, "error": "Uploaded size does not match."}), 400
+            finally:
+                # Drop the parts no matter what so they never accumulate.
+                shutil.rmtree(parts_dir, ignore_errors=True)
+
+            probe = open_video_capture(dest)
+            readable = False
+            if probe.isOpened():
+                ok, first = probe.read()
+                readable = bool(ok and first is not None)
+            probe.release()
+            if not readable:
+                _remove_upload(dest)
+                return jsonify({"ok": False, "error": "That file could not be read as a video."}), 400
+
+            name = Path(file_name).name[:120]
+            set_video(dest, name)
+            print(f"[stream] admin uploaded video {name} ({total_size} bytes) — switching feed")
+            return jsonify({"ok": True, "source": "video", "video_name": name})
+
+        # Intermediate chunk: acknowledge and wait for the next one.
+        return jsonify({"ok": True, "chunk": chunk_index + 1, "total": chunk_total})
+
+    # ---- Legacy whole-file upload (multipart "video" field) ----
     file = request.files.get("video")
     if file is None or not file.filename:
         return jsonify({"ok": False, "error": "Choose a video file to upload."}), 400

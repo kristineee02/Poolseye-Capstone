@@ -110,6 +110,7 @@ const CameraPanel = forwardRef(function CameraPanel({ compact = false, onNotify,
   const [reconnecting, setReconnecting] = useState(false)
   const { status, showStatus, closeStatus } = useStatusModal()
   const fileInputRef = useRef(null)
+  const abortCtrlRef = useRef(null)
   const streamSrc = `${STREAM_BASE}/stream`
   const online = streamStatus === 'online'
   const playingVideo = source === 'video'
@@ -186,7 +187,16 @@ const CameraPanel = forwardRef(function CameraPanel({ compact = false, onNotify,
     if (!file) return
     setUploadFileName(file.name)
     setUploadProgress(0)
-    const result = await uploadVideo(file, setUploadProgress)
+    const abortCtrl = new AbortController()
+    abortCtrlRef.current = abortCtrl
+    const result = await uploadVideo(file, setUploadProgress, { signal: abortCtrl.signal })
+    abortCtrlRef.current = null
+    // A canceled upload is not an error; just clear the progress UI.
+    if (result.aborted) {
+      setUploadProgress(null)
+      setUploadFileName('')
+      return
+    }
     if (!result.ok) {
       setUploadProgress(null)
       showStatus({
@@ -222,6 +232,12 @@ const CameraPanel = forwardRef(function CameraPanel({ compact = false, onNotify,
       title: 'Video uploaded successfully',
       message: `${result.video_name || file.name} is now playing with AI detection. It will loop continuously until you click “Back to live CCTV”.`,
     })
+  }
+
+  const cancelUpload = () => {
+    abortCtrlRef.current?.abort()
+    setUploadProgress(null)
+    setUploadFileName('')
   }
 
   const backToLive = async () => {
@@ -293,7 +309,20 @@ const CameraPanel = forwardRef(function CameraPanel({ compact = false, onNotify,
           </>
         )}
         <div className="camera-head-right">
-          {uploading ? <span className="t-pill">Uploading <b>{uploadProgress}%</b></span> : null}
+          {uploading ? (
+            <>
+              <span className="t-pill">Uploading <b>{uploadProgress}%</b></span>
+              <button
+                type="button"
+                className="ctrl-btn"
+                onClick={cancelUpload}
+                title="Cancel upload"
+                aria-label="Cancel upload"
+              >
+                <Icon.X />
+              </button>
+            </>
+          ) : null}
           {playingVideo ? (
             <button
               type="button"

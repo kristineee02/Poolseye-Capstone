@@ -1,7 +1,11 @@
 const crypto = require('crypto')
 const fs = require('fs')
 const path = require('path')
+const { pipeline } = require('stream')
+const { promisify } = require('util')
 const cloudinary = require('cloudinary').v2
+
+const streamPipeline = promisify(pipeline)
 
 const MEDIA_DIR = path.join(__dirname, 'media')
 const MEDIA_ROUTE = '/media'
@@ -32,22 +36,39 @@ function useCloudinary() {
   return cloudinaryReady
 }
 
-function uploadToCloudinary(buffer, resourceType) {
+function isReadable(value) {
+  return value != null && typeof value.pipe === 'function' && typeof value.on === 'function'
+}
+
+function uploadToCloudinary(source, resourceType) {
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
       { folder: CLOUDINARY_FOLDER, resource_type: resourceType, public_id: crypto.randomUUID() },
       (err, result) => (err ? reject(err) : resolve(result.secure_url))
     )
-    stream.end(buffer)
+    stream.on('error', reject)
+    if (isReadable(source)) {
+      source.pipe(stream)
+      source.on('error', reject)
+    } else {
+      stream.end(source)
+    }
   })
 }
 
-/** Store a snapshot or clip and return the URI saved on the event. */
-async function saveMedia(buffer, { ext, resourceType }) {
-  if (useCloudinary()) return uploadToCloudinary(buffer, resourceType)
+/** Store a snapshot or clip and return the URI saved on the event.
+ *  `source` may be a Buffer or a readable stream; either way we never hold
+ *  more than a small chunk in memory at once. */
+async function saveMedia(source, { ext, resourceType }) {
+  if (useCloudinary()) return uploadToCloudinary(source, resourceType)
   await fs.promises.mkdir(MEDIA_DIR, { recursive: true })
   const name = `${crypto.randomUUID()}.${ext}`
-  await fs.promises.writeFile(path.join(MEDIA_DIR, name), buffer)
+  const dest = path.join(MEDIA_DIR, name)
+  if (isReadable(source)) {
+    await streamPipeline(source, fs.createWriteStream(dest))
+  } else {
+    await fs.promises.writeFile(dest, source)
+  }
   return `${MEDIA_ROUTE}/${name}`
 }
 
