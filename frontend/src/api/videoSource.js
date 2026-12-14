@@ -125,7 +125,7 @@ export async function uploadVideo(file, onProgress, options = {}) {
   const report = (percent) => { if (onProgress) onProgress(Math.min(100, Math.max(0, percent))) }
 
   const uploadOneChunk = async (chunkNo) => {
-    const start = (chunkNo - 1) * chunkSize
+    const start = chunkNo * chunkSize
     const end = Math.min(start + chunkSize, totalSize)
     const chunk = file.slice(start, end)
     let lastErr
@@ -164,8 +164,9 @@ export async function uploadVideo(file, onProgress, options = {}) {
   }
 
   // Sequential chunks keep memory bounded and preserve order on the server.
+  // Chunks are 0-based to match the server's reassembly logic.
   let finalResult = { ok: true }
-  for (let chunkNo = 1; chunkNo <= totalChunks; chunkNo++) {
+  for (let chunkNo = 0; chunkNo < totalChunks; chunkNo++) {
     const result = await uploadOneChunk(chunkNo)
     if (!result.ok) return result
     finalResult = result
