@@ -344,6 +344,26 @@ def push_category_digest(
     return entry
 
 
+_auth_warned_at = 0.0
+
+
+def warn_ingest_auth(what: str, code: int):
+    """Say plainly why the backend refuses us, at most once a minute."""
+    global _auth_warned_at
+    now = time.time()
+    if now - _auth_warned_at < 60:
+        return
+    _auth_warned_at = now
+    if os.environ.get("EVENTS_INGEST_SECRET"):
+        reason = "EVENTS_INGEST_SECRET here does not match the one on the backend (Render)"
+    else:
+        reason = "EVENTS_INGEST_SECRET is not set here, but the backend requires it"
+    print(
+        f"[events] *** {what} refused with HTTP {code}: {reason}. "
+        "Alerts will NOT appear in Event History until both sides use the same secret. ***"
+    )
+
+
 def sync_event_to_backend(entry: dict):
     """Persist live detection events to the Express backend for Event history."""
     payload = json.dumps(entry).encode("utf-8")
@@ -360,6 +380,8 @@ def sync_event_to_backend(entry: dict):
         except HTTPError as err:
             if err.code < 500:
                 print(f"[events] {entry['id']} rejected by {EVENTS_INGEST_API} ({err.code})")
+                if err.code in (401, 403):
+                    warn_ingest_auth("Saving event", err.code)
                 return
             reason = f"HTTP {err.code}"
         except (URLError, TimeoutError, OSError) as err:
@@ -382,6 +404,8 @@ def upload_event_media(event_id: str, content_type: str, data: bytes) -> str | N
         except HTTPError as err:
             if err.code != 404:
                 print(f"[media] upload for {event_id} rejected ({err.code})")
+                if err.code in (401, 403):
+                    warn_ingest_auth("Snapshot/clip upload", err.code)
                 return None
         except (URLError, TimeoutError, OSError, ValueError):
             pass
@@ -3884,6 +3908,8 @@ def stream_url_register_loop():
                     last_url = url
             except HTTPError as err:
                 print(f"[stream-url] backend rejected registration ({err.code})")
+                if err.code in (401, 403, 503):
+                    warn_ingest_auth("Stream URL registration", err.code)
             except (URLError, TimeoutError, OSError) as err:
                 print(f"[stream-url] could not reach backend ({getattr(err, 'reason', err)})")
         elif last_url is not None:
