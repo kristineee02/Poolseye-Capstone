@@ -3831,6 +3831,67 @@ def acquire_instance_lock() -> bool:
     return True
 
 
+def detect_public_url() -> str | None:
+    """Find the https URL this server is currently reachable on.
+
+    PUBLIC_STREAM_URL wins (use it for Tailscale Funnel or a named tunnel).
+    Otherwise ask the local ngrok agent, then a Cloudflare quick tunnel that
+    was started with `--metrics 127.0.0.1:20241`.
+    """
+    fixed = os.environ.get("PUBLIC_STREAM_URL", "").strip().rstrip("/")
+    if fixed:
+        return fixed
+    try:
+        with urlopen("http://127.0.0.1:4040/api/tunnels", timeout=2) as resp:
+            for tunnel in json.loads(resp.read().decode("utf-8")).get("tunnels", []):
+                url = tunnel.get("public_url", "")
+                if url.startswith("https://"):
+                    return url.rstrip("/")
+    except (URLError, OSError, ValueError):
+        pass
+    try:
+        with urlopen("http://127.0.0.1:20241/quicktunnel", timeout=2) as resp:
+            host = json.loads(resp.read().decode("utf-8")).get("hostname", "")
+            if host:
+                return f"https://{host}"
+    except (URLError, OSError, ValueError):
+        pass
+    return None
+
+
+def stream_url_register_loop():
+    """Tell the backend our public URL so the web app finds us without a redeploy."""
+    secret = os.environ.get("EVENTS_INGEST_SECRET")
+    if not secret:
+        print("[stream-url] EVENTS_INGEST_SECRET not set — not registering the public URL")
+        return
+    endpoint = f"{BACKEND_URL}/api/stream-url"
+    last_url = None
+    while True:
+        url = detect_public_url()
+        if url:
+            try:
+                req = Request(
+                    endpoint,
+                    data=json.dumps({"url": url}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Events-Secret": secret},
+                    method="PUT",
+                )
+                with urlopen(req, timeout=15):
+                    pass
+                if url != last_url:
+                    print(f"[stream-url] registered {url}")
+                    last_url = url
+            except HTTPError as err:
+                print(f"[stream-url] backend rejected registration ({err.code})")
+            except (URLError, TimeoutError, OSError) as err:
+                print(f"[stream-url] could not reach backend ({getattr(err, 'reason', err)})")
+        elif last_url is not None:
+            print("[stream-url] no tunnel detected — set PUBLIC_STREAM_URL or start ngrok/cloudflared")
+            last_url = None
+        time.sleep(45)
+
+
 if __name__ == "__main__":
     if not acquire_instance_lock():
         sys.exit("[stream] another live_server.py instance is already running")
@@ -3856,6 +3917,7 @@ if __name__ == "__main__":
         print(f"[stream] dashboard camera settings unavailable — using rtsp_url from {CONFIG_PATH.name}")
     threading.Thread(target=camera_poll_loop, args=(initial_camera,), daemon=True).start()
     threading.Thread(target=operating_hours_poll_loop, daemon=True).start()
+    threading.Thread(target=stream_url_register_loop, daemon=True).start()
 
     t = threading.Thread(target=capture_loop, args=(cfg,), daemon=True)
     t.start()

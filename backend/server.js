@@ -18,6 +18,7 @@ const { registerOperatingHoursRoutes, seedOperatingHours } = require('./operatin
 const { registerAlarmRoutes } = require('./alarm')
 const { registerDataManagementRoutes } = require('./dataManagement')
 const { addAlertClient } = require('./alertSync')
+const { registerStreamUrlRoutes } = require('./streamUrl')
 
 const app = express()
 const PORT = process.env.PORT || 4000
@@ -197,6 +198,7 @@ app.put('/api/geofence', adminRequired, async (req, res) => {
 initDb()
   .then(async (database) => {
     db = database
+    registerStreamUrlRoutes(app)
     registerAdminAuthRoutes(app, db)
     registerLifeguardRoutes(app, db, adminRequired)
     registerBroadcastRoutes(app, db, adminRequired)
