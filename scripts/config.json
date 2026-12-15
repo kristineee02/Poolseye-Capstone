@@ -106,7 +106,13 @@
         "gap_sec": 2.0,
         "rearm_sec": 45.0,
         "match_iou": 0.2,
-        "max_box_area": 0.9
+        "max_box_area": 0.9,
+        "behavior_requires_model_hint": true,
+        "behavior_hint_sec": 10.0,
+        "crop_pass_enabled": true,
+        "crop_pass_max": 6,
+        "crop_pass_imgsz": 320,
+        "crop_pass_pad": 0.35
     },
     "DROWNING_LOGIC": {
         "angle_threshold": 20.0,

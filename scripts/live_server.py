@@ -724,6 +724,16 @@ class DrowningWatcher:
         self._debug_at = 0.0
         self.swimming_hold_mult = max(1.0, float(cfg.get("behavior_swimming_hold_mult", 2.0)))
         self.behavior_flat = bool(cfg.get("behavior_flat_drowning", False))
+        # Stillness alone is not drowning: a person resting or treading water looks the same.
+        # Require the model to have called "Drowning" on this person recently, even weakly.
+        self.behavior_needs_hint = bool(cfg.get("behavior_requires_model_hint", True))
+        self.behavior_hint_sec = float(cfg.get("behavior_hint_sec", 10.0))
+        # Far and crowded swimmers are tiny in the full frame. Re-run the model on an
+        # upscaled crop around each tracked person so each one is judged on its own.
+        self.crop_pass = bool(cfg.get("crop_pass_enabled", True))
+        self.crop_pass_max = max(1, int(cfg.get("crop_pass_max", 6)))
+        self.crop_pass_imgsz = int(cfg.get("crop_pass_imgsz", 320))
+        self.crop_pass_pad = float(cfg.get("crop_pass_pad", 0.35))
         self.floating_relabel = bool(cfg.get("floating_relabel_enabled", False))
         self.water_classes = {str(c).lower() for c in cfg.get("water_classes", ["Swimming", "Drowning", "Floating"])}
         self.activity_names = {
@@ -1047,6 +1057,8 @@ class DrowningWatcher:
             x1, y1, x2, y2 = box["xyxy"]
             tr = self._tracks[best]
             tr.update(box=box["xyxy"], seen=now, last=box)
+            if str(box.get("name", "")).lower() == "drowning":
+                tr["drown_at"] = now
             tr["history"].append((now, (x1 + x2) / 2, (y1 + y2) / 2, max(1.0, x2 - x1), max(1.0, y2 - y1)))
         for tid in [t for t, tr in self._tracks.items() if now - tr["seen"] > self.gap_sec]:
             del self._tracks[tid]
@@ -1086,6 +1098,8 @@ class DrowningWatcher:
             # The activity model already says this person is floating — respect that.
             if str(tr["last"].get("name", "")).lower() == "floating":
                 continue
+            if self.behavior_needs_hint and now - tr.get("drown_at", -1e9) > self.behavior_hint_sec:
+                continue  # still, but the model never suspected drowning: resting or treading water
             x1, y1, x2, y2 = tr["box"]
             if pool_drawn and classify_zone((x1 + x2) / 2, y2, zones_px, orange_px) == "clear":
                 continue
@@ -1381,6 +1395,65 @@ class DrowningWatcher:
             boxes.append(held)
         return held_labels, boxes
 
+    def _crop_pass_detections(self, frame, reports: list, detections: list, min_conf: float) -> list[dict]:
+        """Classify each tracked person on its own upscaled crop (far and crowded swimmers)."""
+        if not self.crop_pass or not reports:
+            return []
+        h, w = frame.shape[:2]
+        people = []
+        for r in reports:
+            xy = r.get("xyxy")
+            if xy is None:
+                continue
+            box = [float(v) for v in xy]
+            if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+                continue
+            # The full-frame pass already caught this one.
+            if any(
+                d["name"] == "Drowning" and d["conf"] >= self.drowning_class_conf
+                and _box_overlap_of_smaller(box, d["xyxy"]) >= 0.5
+                for d in detections
+            ):
+                continue
+            people.append(box)
+        # Smallest (farthest) first: those are the ones the full frame pass misses.
+        people.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+        crops, meta = [], []
+        for box in people[: self.crop_pass_max]:
+            bw, bh = box[2] - box[0], box[3] - box[1]
+            cx1, cy1 = max(0, int(box[0] - bw * self.crop_pass_pad)), max(0, int(box[1] - bh * self.crop_pass_pad))
+            cx2, cy2 = min(w, int(box[2] + bw * self.crop_pass_pad)), min(h, int(box[3] + bh * self.crop_pass_pad))
+            if cx2 - cx1 < 8 or cy2 - cy1 < 8:
+                continue
+            crops.append(frame[cy1:cy2, cx1:cx2])
+            meta.append((cx1, cy1, box))
+        if not crops:
+            return []
+        results = self.model.predict(crops, conf=min_conf, imgsz=self.crop_pass_imgsz, verbose=False)
+        found = []
+        for res, (ox, oy, person) in zip(results, meta):
+            if res.boxes is None or not len(res.boxes):
+                continue
+            for xyxy, cls, c in zip(
+                res.boxes.xyxy.cpu().numpy(),
+                res.boxes.cls.cpu().numpy().astype(int),
+                res.boxes.conf.cpu().numpy(),
+            ):
+                mapped = [float(xyxy[0]) + ox, float(xyxy[1]) + oy, float(xyxy[2]) + ox, float(xyxy[3]) + oy]
+                # Only the person this crop is about, not a neighbour who is also in it.
+                if _box_overlap_of_smaller(mapped, person) < 0.5:
+                    continue
+                name = self.activity_names.get(str(self.model.names.get(int(cls), cls)).strip().lower())
+                if name is None:
+                    continue
+                found.append({
+                    "xyxy": mapped,
+                    "conf": round(float(c), 2),
+                    "name": name,
+                    "alert": int(cls) in self.class_ids and c >= self.conf,
+                })
+        return found
+
     def update(self, frame, reports: list, zcfg: dict, now: float, use_zones: bool = True) -> list[dict]:
         """Return {id, zone, conf} for each person whose distress just outlasted hold_sec."""
         if now - self._last_run < self.interval:
@@ -1417,6 +1490,7 @@ class DrowningWatcher:
         # This model is trained for these four swimmer states. Do not expose an
         # accidental/unknown class id as a misleading activity label.
         detections = [d for d in detections if d["name"] is not None]
+        detections.extend(self._crop_pass_detections(frame, reports, detections, min(min_conf, self.floating_conf)))
         detections = [
             d for d in detections
             if self.box_area_allowed(d["xyxy"], w, h, use_zones)
