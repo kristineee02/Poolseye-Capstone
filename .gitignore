@@ -32,3 +32,7 @@ backend/data/*.db-journal
 backend/data/admin_password_backup*.json
 ai/.env
 mobile/.env
+
+# Machine-specific training yaml and model backups
+dataset/**/dataset.local.yaml
+scripts/drowning_best.backup.pt

@@ -1,9 +1,14 @@
-path: ../../dataset/drowning
+# Class ids MUST match scripts/drowning_best.pt and scripts/live_server.py.
+# `path` is replaced with this folder's absolute path by scripts/train_drowning.py,
+# so the dataset works on any machine.
+path: .
 train: images/train
-val:   images/val
-test:  images/test
+val: images/val
+test: images/test
 
-nc: 2
+nc: 4
 names:
-  0: person_normal
-  1: person_drowning
+  0: Drowning
+  1: Floating
+  2: Normal
+  3: Swimming

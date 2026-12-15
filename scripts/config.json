@@ -89,7 +89,7 @@
         "class_window_sec": 3.0,
         "class_confirm_hits": 2,
         "drowning_confirm_hits": 3,
-        "drowning_class_confidence": 0.25,
+        "drowning_class_confidence": 0.4,
         "splash_filter_enabled": false,
         "splash_min_person_ratio": 0.25,
         "splash_min_area_frac": 0.003,
